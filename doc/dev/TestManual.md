@@ -8,17 +8,44 @@
 
 ## 运行测试
 
-### 基本命令
+### 本地默认：一次快速检查
+
+代码变更后及提交前，默认只运行：
 
 ```bash
-npm run backend:test                      # node 模式运行所有测试
-npm run backend:test -- --run --reporter=verbose  # 详细输出
-npm run backend:test -- --run tests/api/user/user.test.ts  # 特定文件
-npm run backend:test -- --run -t "should create user"       # 特定用例
+npm run check:quick
+npm run check:quick -- --base origin/master   # 合并基点至 HEAD 的变更，加上工作区变更
+npm run check:quick -- --dry-run              # 只查看范围，不执行检查
 ```
 
-1. 通常情况下，使用 `npm run backend:test` 命令即可
-2. 全量命令可参考 package.json
+- 默认收集 Git 已暂存、未暂存和未跟踪文件；重命名按删除与新增处理。已删除文件仍参与受影响包的判断，但不再 lint 或执行其测试。
+- 单次执行，不进入 watch 模式、不自动修复或格式化文件。没有变更时直接退出，不启动测试环境。
+- **格式**：检查变更行的 Git 空白错误、新文件行尾空白及修改文件中的合并冲突标记。项目没有统一格式化器，因此这不是全量风格检查；保持所在文件原有格式，不重新格式化无关代码。
+- **代码检查**：只对修改过的 JS/TS/Vue 文件运行 ESLint。前端沿用现有配置；后端与 Node 脚本使用根目录配置，复用前端已安装的 ESLint、typescript-eslint 和 globals，不添加依赖。涉及代码检查时需先安装根目录及前端依赖。修改的 Shell 脚本及提交 hook 运行 `bash -n`；Python 文件用标准库 AST 检查语法（不执行脚本），Rust 文件运行 `rustfmt --check`（不递归格式化子模块）。
+- **类型检查**：对受影响包运行后端 `tsc --noEmit`、前端 `vue-tsc -b`（不执行 Vite 构建），Rust 源码或 Cargo 配置变更时运行 `cargo check --tests --locked`（不执行测试）。本仓库不是 npm workspace；脚本识别本地包依赖（包名或 `file:`），同时检查其依赖和消费方。类型检查不能安全地只检查单个文件，因此以包为单位，并由编译器检查导入与 TypeScript project references；第三方依赖按项目已有类型配置处理，不单独编译 node_modules。
+- **测试**：只运行新增或修改的测试文件。后端通过现有 Vitest 配置运行 Node 模式，强制关闭真实 API；前端使用其现有 Vitest 配置；检查脚本的 `script/*.test.js` 使用 Node 内置测试运行器；修改的 Rust 独立集成测试文件用 `cargo test --test <文件名>` 定向运行，源码内嵌 Rust 单元测试无法按文件安全筛选，默认留给 CI。没有修改测试时不调用测试运行器；不会用 changed/related 扩大范围，也不会启动 Worker 全量测试。选中的后端用例仍会使用原有数据库/服务 setup，不等于无资源的单元测试。
+- **跨文件检查**：解析修改的 JSON；包清单或锁文件变更时检查依赖声明一致性；版本相关文件变更时检查根目录、前端、Tauri 的清单、锁文件（含根包元数据）、Tauri 配置和 Cargo 版本一致性，口径与版本校验 hook 相同。
+- 每项检查执行一次；失败后继续其他检查，最终以非零退出码报告失败。`--dry-run` 不执行任何验证，不能作为检查通过的证明。
+
+**不要把快速检查当成全量验证。** API 响应与前端消费方、数据库迁移与模型、动态导入、资源路径、部署配置和原生 sidecar 等跨文件运行时契约不一定能被类型或 lint 发现。脚本会提醒检查这些契约；修改它们时应检查关联文件，并按实际风险补跑最小回归用例。Rust 检查需要本地 Rust 工具链和 Tauri 编译前提（例如 sidecar），缺失时报告失败，不自动构建整套应用。完整构建和完整测试由 GitHub Actions 负责。
+
+### 测试取舍
+
+1. 测试可能出现故障并影响结果的行为：无效输入、权限边界、状态转换、并发、重试、数据持久化、协议转换等。
+2. 修复此类 bug 时先用最小相关测试复现失败，再修改并验证；前后只运行相关文件或用例，不扩大为完整套件。
+3. 类型本身已保证的功能、简单逻辑、复制文本、冒烟测试、仅镜像 mock 调用的断言、回调连接和渲染为静态标记的属性，无需专门添加测试。不要为细枝末节的修改添加 UI 测试。
+4. 除非用户明确要求，否则不要运行完整测试套件，尤其是全量后端 Node/MySQL/Worker、覆盖率和完整前端构建。GitHub Actions 已运行后端各模式全量测试；本地只做上述快速检查和必要的定向验证。
+
+### 定向测试命令
+
+```bash
+npm run backend:test -- tests/api/user/user.test.ts  # 指定文件
+npm run backend:test -- tests/api/user/user.test.ts -t "should create user"  # 指定文件中的用例
+npm --prefix frontend run test:run -- src/utils/listResponse.test.ts
+node --test script/quick-check.test.js
+```
+
+全量命令仍保留在 package.json，供 GitHub Actions 或用户明确要求时使用；不要把不带文件范围的 `backend:test` 作为本地默认命令。
 
 ### 环境变量
 
@@ -57,9 +84,9 @@ ROOT_TOKEN=your-admin-token-here
 ### 示例
 
 ```bash
-TEST_MODE=worker npm run backend:test                                # worker 模式
-TEST_VERBOSE=true TEST_CLEANUP=false npm run backend:test           # 调试模式
-TEST_REAL_API=true npm run backend:test                             # 真实 API
+TEST_MODE=worker npx vitest run tests/api/user/user.test.ts --config vitest.worker.config.ts  # 明确需要时定向验证 Worker
+TEST_VERBOSE=true TEST_CLEANUP=false npm run backend:test -- tests/api/user/user.test.ts    # 调试指定文件
+TEST_REAL_API=true npm run backend:test -- tests/api/user/user.test.ts                     # 明确需要时使用真实 API
 ```
 
 ### MySQL 后端测试
