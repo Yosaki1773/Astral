@@ -215,7 +215,9 @@ async function sendRequestToUpstream(
     try {
         const parsedBody = JSON.parse(upstreamBody);
         requestModel = parsedBody.model || "unknown";
-    } catch (e) {}
+    } catch {
+        // 非 JSON 请求体保留默认 model 名 "unknown"
+    }
     converter?.updateModel(requestModel);
 
     // 5. OpenAI 流式请求注入 stream_options，让上游在最后一帧返回 usage
@@ -296,7 +298,7 @@ async function sendRequestToUpstream(
                 headers: finalHeaders,
                 body: upstreamBody,
                 signal: clientAbortCtrl.signal,
-                ...(dispatcher ? { dispatcher: dispatcher } as any : {}),
+                ...(dispatcher ? ({ dispatcher } as unknown as RequestInit) : {}),
             });
         } catch (e) {
             console.error("Upstream fetch failed:", e);
@@ -321,8 +323,12 @@ async function sendRequestToUpstream(
         }
         console.log("upstream response status:", upstreamRes.status);
 
+        const isStream =
+            upstreamRes.ok &&
+            upstreamRes.headers.get("content-type")?.startsWith("text/event-stream");
+
         let preReadText: string | undefined;
-        if (upstreamRes.status === 400 && signatureRetries < GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT) {
+        if (!isStream && signatureRetries < GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT) {
             const repaired = geminiThoughtSignatureUtil.replaceSignatures(upstreamBody, upstreamFormat);
             if (repaired) {
                 preReadText = await responseHandlerService.readNonStreamResponseText(c, upstreamRes, record);
@@ -341,11 +347,7 @@ async function sendRequestToUpstream(
             }
         }
 
-        const isStream =
-            upstreamRes.ok &&
-            upstreamRes.headers.get("content-type")?.startsWith("text/event-stream");
-
-        // 8. 只将最终响应交给 handler，避免可恢复的 400 提前落为终态失败。
+        // 8. 只将最终响应交给 handler，避免可恢复的签名报错提前落为终态失败。
         if (isStream) {
             return responseHandlerService.handleStreamResponse(c, upstreamRes, record, modelConfig, user, clientFormat, upstreamFormat, converter, expectedChoiceCount);
         }
@@ -545,34 +547,34 @@ async function sendRequest(
                 }
 
                 return response;
-            } catch (e: any) {
+            } catch (e: unknown) {
                 if (c.req.raw.signal.aborted || e instanceof customError.AppError
                     || (abortTimeoutUtil.isTaggedError(e) && e.failedCode === FailedCode.UNKNOWN)) {
                     throw e;
                 }
 
                 // 唯一的失败处理点：HTTP 错误与网络异常在这里汇合
-                const httpFailure = e instanceof UpstreamResponseError;
-                lastFailureCode = httpFailure ? null : (abortTimeoutUtil.isTaggedError(e) ? e.failedCode : FailedCode.UNKNOWN);
+                const upstreamError = e instanceof UpstreamResponseError ? e : null;
+                lastFailureCode = upstreamError !== null ? null : (abortTimeoutUtil.isTaggedError(e) ? e.failedCode : FailedCode.UNKNOWN);
 
                 // 全局冷却：仅上游自身故障才标记（5xx、402 余额不足、网络不可达），
                 // 4xx 请求侧错误不惩罚上游，避免健康上游被无辜跳过（本请求的循环防护由 routingContext 承担）
-                const failureStatus = httpFailure ? e.response.status : null;
+                const failureStatus = upstreamError !== null ? upstreamError.response.status : null;
                 if (cooldownEnabled && upstreamHealthService.shouldMarkFailure(failureStatus)) {
                     upstreamHealthService.markFailure(vendor.id, vendorModelName, upstreamFormat);
                 }
 
                 // failover 关闭：HTTP 错误直接回传响应，网络异常抛原始异常，不继续尝试
                 if (!failoverEnabled) {
-                    if (httpFailure) {
-                        return e.response;
+                    if (upstreamError !== null) {
+                        return upstreamError.response;
                     }
                     throw e;
                 }
 
                 // 切换动作由时间线自然体现（上一次尝试的结果 → 下一次路由选择），不再单独记 failover 活动
-                lastFailure = httpFailure
-                    ? e.response
+                lastFailure = upstreamError !== null
+                    ? upstreamError.response
                     : buildUpstreamFailureResponse(c, e);
                 c.status(200);   // 复位上下文状态，避免上次失败的 error 状态影响下一次尝试
             }

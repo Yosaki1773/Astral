@@ -15,22 +15,41 @@ function toolCall(signature: unknown) {
 
 
 describe("Gemini thought signature error recognition", () => {
-    it.each(["Invalid thought signature", "Corrupted thought signature", "INVALID  THOUGHT_SIGNATURE", "Corrupted\nthought\tsignature at index 2"])
-        ("recognizes a structured rejection: %s", message => {
-            expect(geminiThoughtSignatureUtil.isRejectedSignatureError(400, JSON.stringify({ error: { message } }))).toBe(true);
-        });
+    it.each([
+        "Invalid thought signature",
+        "Corrupted thought signature",
+        "Missing thought signature",
+        "Thought signature validation failed",
+        "INVALID  THOUGHT_SIGNATURE",
+        "invalid_thought_signature",
+        "Corrupted\nthought\tsignature at index 2",
+    ])("recognizes a structured rejection: %s", message => {
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(400, JSON.stringify({ error: { message } }))).toBe(true);
+    });
 
-    it("recognizes top-level and non-JSON error messages", () => {
+    it("recognizes top-level, array, string error, and non-JSON error messages", () => {
         expect(geminiThoughtSignatureUtil.isRejectedSignatureError(400, '{"message":"Invalid thought signature"}')).toBe(true);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(500, '{"error":"Missing thought_signature"}')).toBe(true);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(502, JSON.stringify([{ error: { message: "Corrupted thought signature" } }]))).toBe(true);
         expect(geminiThoughtSignatureUtil.isRejectedSignatureError(400, "Error: Corrupted thought signature.")).toBe(true);
     });
 
-    it.each([200, 401, 429, 500])("rejects status %s even with a signature error", status => {
-        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(status, "Invalid thought signature")).toBe(false);
+    it.each([400, 401, 422, 429, 500, 502])("recognizes signature errors regardless of non-2xx status %s", status => {
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(status, "Invalid thought signature")).toBe(true);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(status, JSON.stringify({ error: { message: "Thought signature mismatch" } }))).toBe(true);
+    });
+
+    it("recognizes structured error JSON on HTTP 200 but ignores plain text or normal completions", () => {
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(200, JSON.stringify({ error: { message: "Invalid thought signature" } }))).toBe(true);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(200, JSON.stringify({ message: "Missing thought signature" }))).toBe(true);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(200, "Invalid thought signature")).toBe(false);
+        expect(geminiThoughtSignatureUtil.isRejectedSignatureError(200, JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "Invalid thought signature" } }],
+        }))).toBe(false);
     });
 
     it.each([
-        "Invalid model", "Missing thought signature", "Invalid signature", "Corrupted thought process",
+        "Invalid model", "Invalid signature", "Corrupted thought process",
         '{"error":{"message":"Invalid model"},"data":{"message":"Invalid thought signature"}}',
         '{"messages":[{"content":"Invalid thought signature"}]}',
         '{"error":{"message":null}}', "null", '"Invalid thought signature"', "",
@@ -63,21 +82,19 @@ describe("Gemini thought signature replacement", () => {
         expect(geminiThoughtSignatureUtil.replaceSignatures(result!.body, ApiFormat.OPENAI)).toBeNull();
     });
 
-    it.each([undefined, null, "", 42, {}, [], dummy, "context_engineering_is_the_way_to_go"])
-        ("does not invent or replace an absent/non-string/already bypassed signature: %s", signature => {
-            const body = JSON.stringify({ messages: [{ role: "assistant", tool_calls: [toolCall(signature)] }] });
-            expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.OPENAI)).toBeNull();
-        });
+    it.each([undefined, null, "", 42, {}, [], dummy, "context_engineering_is_the_way_to_go"])("does not invent or replace an absent/non-string/already bypassed signature: %s", signature => {
+        const body = JSON.stringify({ messages: [{ role: "assistant", tool_calls: [toolCall(signature)] }] });
+        expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.OPENAI)).toBeNull();
+    });
 
     it.each([ApiFormat.ANTHROPIC, ApiFormat.RESPONSES])("does not reinterpret Gemini-like fields in protocol %s", format => {
         const body = JSON.stringify({ messages: [{ role: "assistant", tool_calls: [toolCall("foreign")] }] });
         expect(geminiThoughtSignatureUtil.replaceSignatures(body, format)).toBeNull();
     });
 
-    it.each(["not json", "null", "[]", "{}", '{"messages":{}}', '{"messages":[null,42,{"role":"assistant","tool_calls":{}}]}'])
-        ("leaves requests without supported slots alone: %s", body => {
-            expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.OPENAI)).toBeNull();
-        });
+    it.each(["not json", "null", "[]", "{}", '{"messages":{}}', '{"messages":[null,42,{"role":"assistant","tool_calls":{}}]}'])("leaves requests without supported slots alone: %s", body => {
+        expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.OPENAI)).toBeNull();
+    });
 
     it("repairs Responses function-call metadata without touching opaque reasoning or tool output", () => {
         const request = {
@@ -131,11 +148,10 @@ describe("Gemini thought signature replacement", () => {
         expect(geminiThoughtSignatureUtil.replaceSignatures(result!.body, format)).toBeNull();
     });
 
-    it.each(["call-only", "call-A__thought__not-base64!", "call-A__thought__", `call-A__thought__${btoa(dummy)}`])
-        ("does not rewrite unsupported or already bypassed embedded IDs: %s", call_id => {
-            const body = JSON.stringify({ input: [{ type: "function_call", call_id, name: "weather", arguments: "{}" }] });
-            expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.RESPONSES)).toBeNull();
-        });
+    it.each(["call-only", "call-A__thought__not-base64!", "call-A__thought__", `call-A__thought__${btoa(dummy)}`])("does not rewrite unsupported or already bypassed embedded IDs: %s", call_id => {
+        const body = JSON.stringify({ input: [{ type: "function_call", call_id, name: "weather", arguments: "{}" }] });
+        expect(geminiThoughtSignatureUtil.replaceSignatures(body, ApiFormat.RESPONSES)).toBeNull();
+    });
 
     it("leaves opaque Responses input and missing signatures untouched", () => {
         for (const input of ["Hello", null, {}, [], [{ type: "reasoning", encrypted_content: "foreign-signature" }]]) {
