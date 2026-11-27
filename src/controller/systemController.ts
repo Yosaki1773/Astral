@@ -5,6 +5,7 @@ import userManager from "../manager/userManager";
 import vendorManager from "../manager/vendorManager";
 import modelManager from "../manager/modelManager";
 import recordManager from "../manager/recordManager";
+import recordService from "../service/recordService";
 import hostService from "../service/hostService";
 import tenantService from "../service/tenantService";
 import versionUtil from "../util/versionUtil";
@@ -189,7 +190,15 @@ async function checkUpdate(c: Context) {
     return c.json(status);
 }
 
+async function storageUsage(c: Context) {
+    return c.json({
+        record_payload_size_bytes: await recordService.getPayloadStorageSize(),
+    });
+}
+
+
 export default {
+    storageUsage,
     welcome,
     status,
     checkUpdate,

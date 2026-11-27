@@ -182,6 +182,15 @@
                                     </a-select>
                                 </div>
                             </div>
+                            <div class="setting-item" v-if="appStore.mode === RunMode.NODE">
+                                <div class="setting-info">
+                                    <div class="setting-title">记录内容占用空间</div>
+                                    <div class="setting-desc">所有已保存请求/响应内容的总大小，不含记录元数据、索引和日志文件</div>
+                                </div>
+                                <div class="setting-action" style="color: var(--text-primary); white-space: nowrap;" aria-live="polite">
+                                    {{ recordPayloadStorageSize }}
+                                </div>
+                            </div>
                         </div>
                     </div>
 
@@ -293,7 +302,7 @@
 import { onMounted, reactive, ref, computed } from 'vue';
 import { message } from 'ant-design-vue/es';
 import { getConfig, updateConfig } from '@/api/config';
-import { checkUpdate } from '@/api/system';
+import { checkUpdate, getRecordStorageUsage } from '@/api/system';
 import { clearPayload, clearAllRecords } from '@/api/record';
 import { useAppStore } from '@/stores/app';
 import { RunMode } from '@/types/system';
@@ -315,6 +324,15 @@ const latestVersion = ref('');
 const loading = ref(false);
 const saving = ref(false);
 const activeTab = ref('modules');
+const recordPayloadSizeBytes = ref<number | null>(null);
+const recordPayloadStorageSize = computed(() => {
+    const bytes = recordPayloadSizeBytes.value;
+    if (bytes === null) return loading.value ? '加载中…' : '暂不可用';
+    if (bytes === 0) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 2)} ${units[index]}`;
+});
 
 const deleteModalVisible = ref(false);
 const deleteMode = ref<'payload' | 'all'>('payload');
@@ -419,8 +437,21 @@ async function loadConfig(): Promise<void> {
 
         form.module_client_config_enabled = config.module_client_config_enabled === "true";
         originalConfig.module_client_config_enabled = config.module_client_config_enabled === "true";
+
+        await loadRecordStorageUsage();
     } finally {
         loading.value = false;
+    }
+}
+
+async function loadRecordStorageUsage(): Promise<void> {
+    recordPayloadSizeBytes.value = null;
+    if (appStore.mode !== RunMode.NODE) return;
+    try {
+        const usage = await getRecordStorageUsage();
+        recordPayloadSizeBytes.value = usage.record_payload_size_bytes;
+    } catch {
+        // 请求拦截器提示错误，大小显示为暂不可用，不影响配置读取或清理结果。
     }
 }
 
@@ -487,6 +518,7 @@ async function handleDeleteConfirm() {
             message.success(`已删除 ${res.deleted} 条请求记录`);
         }
         deleteModalVisible.value = false;
+        await loadRecordStorageUsage();
     } catch {
         message.error('删除失败');
     } finally {

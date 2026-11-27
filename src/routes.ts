@@ -1,5 +1,4 @@
 import { Hono, MiddlewareHandler } from "hono";
-import { HTTPException } from "hono/http-exception";
 import { ApiFormat, UserType } from "./constants";
 import { SgUser } from "./model/sgUser";
 import { SgModel } from "./model/sgModel";
@@ -131,6 +130,7 @@ app.onError((err, c) => {
 // System
 app.get("/welcome", systemController.welcome);
 app.get("/status.json", authMiddleware.requireAdmin, systemController.status);
+app.get("/storage/usage.json", authMiddleware.requireAdmin, systemController.storageUsage);
 app.get("/update.json", authMiddleware.requireAdmin, systemController.checkUpdate);
 app.get("/config.json", authMiddleware.requireAdmin, configController.getConfig);
 app.put("/config.json", authMiddleware.requireAdmin, configController.updateConfig);

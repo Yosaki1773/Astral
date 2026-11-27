@@ -130,9 +130,18 @@ async function listKeysByPrefix(prefix: string, limit?: number): Promise<string[
     return (await q.get()).all().map((row: { object_key: string }) => row.object_key);
 }
 
+/** 聚合大小元数据，不读取 data BLOB。 */
+async function sumSizeByPrefix(prefix: string): Promise<number> {
+    return Number(await SgStorageRecord.query()
+        .where("object_key", "like", `${prefix}%`)
+        .sum("size_bytes") || 0);
+}
+
+
 export type { StoredObject };
 
 export default {
+    sumSizeByPrefix,
     putToTable,
     getFromTable,
     deleteFromTable,

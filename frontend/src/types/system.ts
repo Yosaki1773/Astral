@@ -33,6 +33,11 @@ export interface StorageStatus {
     r2_unavailable_reason?: string;
 }
 
+export interface RecordStorageUsageResponse {
+    /** 数据库中所有请求/响应内容的字节总量；Worker 模式不统计，返回 null */
+    record_payload_size_bytes: number | null;
+}
+
 export interface TenantStatus {
     /** 调用方用户归属租户（root 为 null） */
     id?: number | null;

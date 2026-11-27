@@ -1,6 +1,8 @@
 import { SgRecord } from "../model/sgRecord";
 import { SgRecordStatus, ApiFormat, ConfigKey, RequestActivityStage, ActivityLevel } from "../constants";
 import recordManager, { type RecordUpdateData } from "../manager/recordManager";
+import storageManager from "../manager/storageManager";
+import ormService from "./ormService";
 import objectStorageService from "./objectStorageService";
 import configService from "./configService";
 import requestActivityService from "./requestActivityService";
@@ -336,7 +338,17 @@ async function recordFailedRequest(
     }
 }
 
+/** 当前已保存的请求/响应内容大小；Worker 的 R2 数据不纳入本地统计。 */
+async function getPayloadStorageSize(): Promise<number | null> {
+    if (!ormService.isNode) {
+        return null;
+    }
+    return storageManager.sumSizeByPrefix(RECORD_PAYLOAD_PREFIX);
+}
+
+
 export default {
+    getPayloadStorageSize,
     create,
     update,
     updateResponsePayload,
