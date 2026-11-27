@@ -115,6 +115,13 @@ test('rejects malformed JSON, stale dependency declarations and cross-package ve
 });
 
 
+test('backend and frontend lint configurations can run successively without parser state leaking', async () => {
+    const root = path.resolve(__dirname, '..');
+    await quickCheck.lintFiles(['eslint.config.js'], root);
+    await quickCheck.lintFiles(['frontend/src/types/system.ts'], root, path.join(root, 'frontend'));
+});
+
+
 test('a clean working tree exits without requiring installed tools or package manifests', async t => {
     const { root } = repository(t);
     await quickCheck.main([], root);

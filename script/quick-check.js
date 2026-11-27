@@ -131,6 +131,19 @@ function checkConsistency(files, root) {
 }
 
 
+async function lintFiles(files, root, cwd = root) {
+    const frontendRequire = createRequire(path.join(root, 'frontend/package.json'));
+    const { ESLint } = frontendRequire('eslint');
+    const eslint = new ESLint({
+        cwd,
+        overrideConfig: { languageOptions: { parserOptions: { tsconfigRootDir: cwd } } },
+    });
+    const results = await eslint.lintFiles(files.map(file => path.join(root, file)));
+    console.log((await eslint.loadFormatter('stylish')).format(results));
+    if (results.some(result => result.errorCount > 0)) throw new Error('ESLint errors found');
+}
+
+
 async function main(args = process.argv.slice(2), root = ROOT) {
     let base;
     let dryRun = false;
@@ -184,14 +197,7 @@ async function main(args = process.argv.slice(2), root = ROOT) {
     for (const [key, cwd] of [['backendLint', root], ['frontendLint', path.join(root, 'frontend')]]) {
         const targets = plan[key].filter(file => existing.includes(file));
         if (!targets.length) continue;
-        await step(`ESLint: ${targets.join(', ')}`, async () => {
-            const frontendRequire = createRequire(path.join(root, 'frontend/package.json'));
-            const { ESLint } = frontendRequire('eslint');
-            const eslint = new ESLint({ cwd });
-            const results = await eslint.lintFiles(targets.map(file => path.join(root, file)));
-            console.log((await eslint.loadFormatter('stylish')).format(results));
-            if (results.some(result => result.errorCount > 0)) throw new Error('ESLint errors found');
-        });
+        await step(`ESLint: ${targets.join(', ')}`, () => lintFiles(targets, root, cwd));
     }
     for (const file of existing.filter(file => file.endsWith('.sh') || file.endsWith('/pre-commit'))) {
         await step(`Shell syntax: ${file}`, () => run('bash', ['-n', file]));
@@ -247,7 +253,7 @@ async function main(args = process.argv.slice(2), root = ROOT) {
 }
 
 
-module.exports = { changedFiles, planChecks, checkConsistency, main };
+module.exports = { changedFiles, planChecks, checkConsistency, lintFiles, main };
 
 if (require.main === module) {
     main().catch(error => {
