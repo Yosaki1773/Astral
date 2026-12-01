@@ -87,7 +87,8 @@ export interface ResponsesNonStreamResponse {
     id: string;
     object: "response";
     created_at: number;
-    status: "completed" | "failed" | "in_progress";
+    status: "completed" | "failed" | "in_progress" | "incomplete";
+    incomplete_details?: { reason?: string } | null;
     error?: { code?: string; message?: string } | null;
     model: string;
     output: ResponsesOutputItem[];
@@ -161,6 +162,7 @@ export type ResponsesStreamEvent =
     | ResponsesEventReasoningSummaryPartDone
     | ResponsesEventOutputItemDone
     | ResponsesEventResponseCompleted
+    | ResponsesEventResponseIncomplete
     | ResponsesEventError
     | ResponsesEventResponseFailed;
 
@@ -282,5 +284,10 @@ export interface ResponsesEventOutputItemDone extends ResponsesEventBase {
 
 export interface ResponsesEventResponseCompleted extends ResponsesEventBase {
     type: "response.completed";
+    response: ResponsesNonStreamResponse;
+}
+
+export interface ResponsesEventResponseIncomplete extends ResponsesEventBase {
+    type: "response.incomplete";
     response: ResponsesNonStreamResponse;
 }

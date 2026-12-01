@@ -4,15 +4,12 @@ import { BaseConverter } from "./BaseConverter";
 import type {
     OpenAIRequest,
     OpenAIResponse,
-    OpenAIMessage,
-    OpenAIChunk,
     ProtocolStreamEvent,
 } from "./protocolTypes";
 import type {
     ResponsesRequest,
     ResponsesNonStreamResponse,
     ResponsesInputItem,
-    ResponsesOutputItem,
     ResponsesContentPart,
     ResponsesEventResponseFailed,
 } from "./responsesTypes";
@@ -32,6 +29,10 @@ import {
 export class OpenAIToResponsesConverter extends BaseConverter {
     private isFirstChunk = true;
     private hasToolCalls = false;
+    private streamCreated = 0;
+    private toolChatIndexByKey = new Map<string, number>();
+    private nextToolChatIndex = 0;
+    private lastToolChatIndex: number | null = null;
     private pendingFinishReason: string | null = null;
 
     // ─── 请求转换 ───
@@ -206,6 +207,9 @@ export class OpenAIToResponsesConverter extends BaseConverter {
             }
         }
 
+        if (upstreamRes.status === "incomplete") {
+            finishReason = upstreamRes.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
+        }
         const finalId = requestId || upstreamRes.id;
         const responseId = finalId.startsWith("chatcmpl-") ? finalId : `chatcmpl-${finalId.replace("resp_", "")}`;
 
@@ -267,17 +271,17 @@ export class OpenAIToResponsesConverter extends BaseConverter {
             }
             case "response.created": {
                 // 发送首个 chunk（包含 role）
-                const response = data.response as any;
-                const model = response?.model || this.requestModel;
-                const id = response?.id || this.responseId;
-                const chatId = id.startsWith("chatcmpl-") ? id : `chatcmpl-${id.replace("resp_", "")}`;
+                const response = data.response as Partial<ResponsesNonStreamResponse> | undefined;
+                if (response?.model) this.updateModel(response.model);
+                if (response?.id) this.updateResponseId(response.id);
+                this.streamCreated = response?.created_at || this.getStreamCreated();
 
                 out.push({
                     data: JSON.stringify({
-                        id: chatId,
+                        id: this.getChatId(),
                         object: "chat.completion.chunk",
-                        created: Math.floor(Date.now() / 1000),
-                        model,
+                        created: this.getStreamCreated(),
+                        model: this.requestModel,
                         choices: [{
                             index: 0,
                             delta: { role: "assistant", content: "" },
@@ -297,13 +301,13 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                         data: JSON.stringify({
                             id: this.getChatId(),
                             object: "chat.completion.chunk",
-                            created: Math.floor(Date.now() / 1000),
+                            created: this.getStreamCreated(),
                             model: this.requestModel,
                             choices: [{
                                 index: 0,
                                 delta: {
                                     tool_calls: [{
-                                        index: data.output_index as number || 0,
+                                        index: this.resolveToolChatIndex(data, item),
                                         id: item.call_id || item.id,
                                         type: "function",
                                         function: {
@@ -327,7 +331,7 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                         data: JSON.stringify({
                             id: this.getChatId(),
                             object: "chat.completion.chunk",
-                            created: Math.floor(Date.now() / 1000),
+                            created: this.getStreamCreated(),
                             model: this.requestModel,
                             choices: [{
                                 index: 0,
@@ -347,13 +351,13 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                         data: JSON.stringify({
                             id: this.getChatId(),
                             object: "chat.completion.chunk",
-                            created: Math.floor(Date.now() / 1000),
+                            created: this.getStreamCreated(),
                             model: this.requestModel,
                             choices: [{
                                 index: 0,
                                 delta: {
                                     tool_calls: [{
-                                        index: data.output_index as number || 0,
+                                        index: this.resolveToolChatIndex(data),
                                         function: { arguments: delta },
                                     }],
                                 },
@@ -372,7 +376,7 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                         data: JSON.stringify({
                             id: this.getChatId(),
                             object: "chat.completion.chunk",
-                            created: Math.floor(Date.now() / 1000),
+                            created: this.getStreamCreated(),
                             model: this.requestModel,
                             choices: [{
                                 index: 0,
@@ -392,17 +396,20 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                 break;
             }
 
-            case "response.completed": {
+            case "response.completed":
+            case "response.incomplete": {
                 const response = data.response as any;
                 const usage = response?.usage;
 
                 // 发送 finish_reason
-                const finishReason = this.hasToolCalls ? "tool_calls" : "stop";
+                const finishReason = eventType === "response.incomplete" || response?.status === "incomplete"
+                    ? (response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length")
+                    : (this.hasToolCalls ? "tool_calls" : "stop");
                 out.push({
                     data: JSON.stringify({
                         id: this.getChatId(),
                         object: "chat.completion.chunk",
-                        created: Math.floor(Date.now() / 1000),
+                        created: this.getStreamCreated(),
                         model: this.requestModel,
                         choices: [{
                             index: 0,
@@ -437,7 +444,7 @@ export class OpenAIToResponsesConverter extends BaseConverter {
                         data: JSON.stringify({
                             id: this.getChatId(),
                             object: "chat.completion.chunk",
-                            created: Math.floor(Date.now() / 1000),
+                            created: this.getStreamCreated(),
                             model: this.requestModel,
                             choices: [],
                             usage: usageData,
@@ -447,6 +454,9 @@ export class OpenAIToResponsesConverter extends BaseConverter {
 
                 // reset state
                 this.hasToolCalls = false;
+                this.toolChatIndexByKey.clear();
+                this.nextToolChatIndex = 0;
+                this.lastToolChatIndex = null;
                 this.isFirstChunk = true;
                 // OpenAI 客户端的终止标记：Responses 上游用 response.completed 收尾，不带 [DONE]
                 out.push({ data: "[DONE]" });
@@ -463,6 +473,22 @@ export class OpenAIToResponsesConverter extends BaseConverter {
         }
 
         return out;
+    }
+
+    private getStreamCreated(): number {
+        return this.streamCreated ||= Math.floor(Date.now() / 1000);
+    }
+
+    // Responses 下标覆盖所有输出项；Chat 下标只数工具。两类事件共用 item id / output_index 映射。
+    private resolveToolChatIndex(data: Record<string, unknown>, item?: { id?: string }): number {
+        const itemId = item?.id ?? data.item_id;
+        const keys: string[] = [];
+        if (typeof itemId === "string") keys.push(`id:${itemId}`);
+        if (typeof data.output_index === "number") keys.push(`output:${data.output_index}`);
+        const existing = keys.map(key => this.toolChatIndexByKey.get(key)).find(index => index !== undefined);
+        const index = existing ?? (keys.length === 0 ? this.lastToolChatIndex : null) ?? this.nextToolChatIndex++;
+        for (const key of keys) this.toolChatIndexByKey.set(key, index);
+        return this.lastToolChatIndex = index;
     }
 
     private getChatId(): string {

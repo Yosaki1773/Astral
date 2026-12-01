@@ -2,10 +2,7 @@ import { describe, it, expect } from "vitest";
 import { ResponsesToOpenAIConverter } from "../../../src/util/protocolConverter/ResponsesToOpenAIConverter";
 import { ConverterFactory } from "../../../src/util/protocolConverter/ConverterFactory";
 import { ApiFormat } from "../../../src/constants";
-import type {
-    ResponsesRequest,
-    ResponsesNonStreamResponse,
-} from "../../../src/util/protocolConverter/responsesTypes";
+import type { ResponsesRequest } from "../../../src/util/protocolConverter/responsesTypes";
 import type {
     OpenAIResponse,
     OpenAIChunk,
@@ -646,6 +643,7 @@ describe("ResponsesToOpenAIConverter", () => {
                 },
             };
             events.push(...streamConverter.convertStreamEvent(JSON.stringify(chunk4)));
+            events.push(...streamConverter.convertStreamEvent("[DONE]"));
 
             // 验证事件
             const eventTypes = events.map((e) => JSON.parse(e.data).type);
@@ -757,6 +755,7 @@ describe("ResponsesToOpenAIConverter", () => {
                 },
             };
             events.push(...streamConverter.convertStreamEvent(JSON.stringify(chunk5)));
+            events.push(...streamConverter.convertStreamEvent("[DONE]"));
 
             // 验证 response.completed 的内容
             const completedEvent = events.find((e) => JSON.parse(e.data).type === "response.completed");
@@ -827,15 +826,16 @@ describe("ResponsesToOpenAIConverter", () => {
                 },
             };
             events.push(...streamConverter.convertStreamEvent(JSON.stringify(chunk4)));
+            events.push(...streamConverter.convertStreamEvent("[DONE]"));
 
             // 验证 response.completed 的内容
             const completedEvent = events.find((e) => JSON.parse(e.data).type === "response.completed");
             const completedData = JSON.parse(completedEvent.data);
             expect(completedData.response.output).toHaveLength(2);
-            expect(completedData.response.output[0].type).toBe("message");
-            expect(completedData.response.output[0].content[0].text).toBe("The answer is 42.");
-            expect(completedData.response.output[1].type).toBe("reasoning");
-            expect(completedData.response.output[1].summary[0].text).toBe("Let me think...");
+            expect(completedData.response.output[0].type).toBe("reasoning");
+            expect(completedData.response.output[0].summary[0].text).toBe("Let me think...");
+            expect(completedData.response.output[1].type).toBe("message");
+            expect(completedData.response.output[1].content[0].text).toBe("The answer is 42.");
         });
 
         it("should generate response.completed on [DONE] when no usage frame received", () => {
@@ -901,7 +901,7 @@ describe("ResponsesToOpenAIConverter", () => {
             expect(completedData.response.output[0].content[0].text).toBe("Hi");
         });
 
-        it("should generate response.completed when usage is combined with finish_reason frame", () => {
+        it("should wait for EOF after a combined finish_reason and usage frame", () => {
             const streamConverter = new ResponsesToOpenAIConverter("gpt-4");
             const events: any[] = [];
 
@@ -938,7 +938,8 @@ describe("ResponsesToOpenAIConverter", () => {
             };
             events.push(...streamConverter.convertStreamEvent(JSON.stringify(chunk2)));
 
-            // 应该已经有 response.completed（不需要 [DONE]）
+            expect(events.map((e) => JSON.parse(e.data).type)).not.toContain("response.completed");
+            events.push(...streamConverter.onUpstreamEnd());
             const eventTypes = events.map((e) => {
                 try {
                     return JSON.parse(e.data).type;

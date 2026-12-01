@@ -4,7 +4,6 @@ import type {
     AnthropicRequest,
     AnthropicResponse,
     AnthropicContentBlock,
-    OpenAIMessage,
     ProtocolStreamEvent,
 } from "./protocolTypes";
 import type {
@@ -21,10 +20,14 @@ import {
     thinkingConfigToOpenAIResponses,
 } from "./thinkingConfig";
 
-const STOP_REASON_MAP: Record<string, string> = {
-    completed: "end_turn",
-    failed: "end_turn",
-};
+interface AnthropicStreamBlockState {
+    blockIndex: number;
+    outputIndex: number;
+    subIndex: number;
+    itemId?: string;
+    type: "text" | "tool_use" | "thinking";
+    closed: boolean;
+}
 
 /**
  * Anthropic → Responses API 转换器
@@ -35,10 +38,10 @@ const STOP_REASON_MAP: Record<string, string> = {
  * 3. convertStreamEvent: Responses 流式 SSE → Anthropic 流式 SSE
  */
 export class AnthropicToResponsesConverter extends BaseConverter {
-    private currentToolCallIndex = -1;
-    private currentContentBlockIndex = -1;
-    private inputTokens = 0;
-    private inReasoning = false;
+    private nextBlockIndex = 0;
+    private blocksByKey = new Map<string, AnthropicStreamBlockState>();
+    private blockByItemId = new Map<string, AnthropicStreamBlockState>();
+    private startUsage?: ResponsesNonStreamResponse["usage"];
 
     // ─── 请求转换 ───
 
@@ -218,7 +221,11 @@ export class AnthropicToResponsesConverter extends BaseConverter {
         // Determine stop_reason
         let stopReason: AnthropicResponse["stop_reason"] = "end_turn";
         const hasToolUse = content.some((b) => b.type === "tool_use");
-        if (hasToolUse) stopReason = "tool_use";
+        if (upstreamRes.status === "incomplete") {
+            if (upstreamRes.incomplete_details?.reason !== "content_filter") stopReason = "max_tokens";
+        } else if (hasToolUse) {
+            stopReason = "tool_use";
+        }
 
         const finalId = requestId || upstreamRes.id;
 
@@ -243,26 +250,42 @@ export class AnthropicToResponsesConverter extends BaseConverter {
 
     // ─── 流式响应转换：Responses SSE → Anthropic SSE ───
 
-    protected doConvertStreamEvent(data: Record<string, unknown>, rawDataStr: string): ProtocolStreamEvent[] {
+    protected doConvertStreamEvent(data: Record<string, unknown>): ProtocolStreamEvent[] {
         const eventType = data.type as string || "";
         const out: ProtocolStreamEvent[] = [];
 
         switch (eventType) {
+            // 上游失败统一转成 Anthropic 的 error 事件：客户端和累加器都按 event: error 认失败
             case "error":
             case "response.failed": {
-                const event = data as unknown as ResponsesEventError | ResponsesEventResponseFailed;
-                const error = event.type === "response.failed" ? event.response?.error : event;
-                return [{ event: "error", data: JSON.stringify({ type: "error", error: { type: error?.code ?? "api_error", message: error?.message ?? "Upstream error" } }) }];
+                const failedEvent = data as unknown as ResponsesEventError | ResponsesEventResponseFailed;
+                const rawError = failedEvent.type === "response.failed"
+                    ? failedEvent.response?.error
+                    : failedEvent;
+                out.push({
+                    event: "error",
+                    data: JSON.stringify({
+                        type: "error",
+                        error: {
+                            // Responses 的错误对象是 { code, message }；Anthropic 的 error.type 用
+                            // 它自己的错误名，这里沿用上游的 code，缺失时退回通用 api_error
+                            type: rawError?.code ?? "api_error",
+                            message: rawError?.message ?? "Upstream error",
+                        },
+                    }),
+                });
+                break;
             }
+
             case "response.created": {
-                const resp = (data as any).response;
+                const resp = data.response as Partial<ResponsesNonStreamResponse> | undefined;
                 this.responseId = resp?.id || this.responseId;
-                const inputTokens = resp?.usage?.input_tokens ?? 0;
-                const cacheReadTokens = resp?.usage?.input_tokens_details?.cached_tokens;
-                this.inputTokens = Math.max(0, inputTokens - (cacheReadTokens ?? 0));
-                this.currentToolCallIndex = -1;
-                this.currentContentBlockIndex = -1;
-                this.inReasoning = false;
+                this.startUsage = resp?.usage;
+                if (resp?.model) this.updateModel(resp.model);
+                const startUsage = this.toAnthropicUsage();
+                this.nextBlockIndex = 0;
+                this.blocksByKey.clear();
+                this.blockByItemId.clear();
 
                 // message_start
                 out.push({
@@ -276,9 +299,8 @@ export class AnthropicToResponsesConverter extends BaseConverter {
                             model: this.requestModel,
                             stop_reason: null,
                             usage: {
-                                input_tokens: this.inputTokens,
+                                ...startUsage,
                                 output_tokens: 0,
-                                ...(cacheReadTokens !== undefined ? { cache_read_input_tokens: cacheReadTokens } : {}),
                             },
                         },
                     }),
@@ -288,27 +310,26 @@ export class AnthropicToResponsesConverter extends BaseConverter {
             }
 
             case "response.output_item.added": {
-                const item = (data as any).item;
+                const item = data.item as Partial<ResponsesOutputItem> | undefined;
                 if (!item) break;
+                const outputIndex = (data.output_index as number | undefined) ?? 0;
 
                 if (item.type === "message") {
-                    // text block start
-                    this.currentContentBlockIndex++;
+                    const block = this.openBlock(outputIndex, 0, "text", item.id);
                     out.push({
                         data: JSON.stringify({
                             type: "content_block_start",
-                            index: this.currentContentBlockIndex,
+                            index: block.blockIndex,
                             content_block: { type: "text", text: "" },
                         }),
                         event: "content_block_start",
                     });
                 } else if (item.type === "function_call") {
-                    this.currentContentBlockIndex++;
-                    this.currentToolCallIndex++;
+                    const block = this.openBlock(outputIndex, 0, "tool_use", item.id);
                     out.push({
                         data: JSON.stringify({
                             type: "content_block_start",
-                            index: this.currentContentBlockIndex,
+                            index: block.blockIndex,
                             content_block: {
                                 type: "tool_use",
                                 id: item.call_id || item.id,
@@ -319,12 +340,11 @@ export class AnthropicToResponsesConverter extends BaseConverter {
                         event: "content_block_start",
                     });
                 } else if (item.type === "reasoning") {
-                    this.currentContentBlockIndex++;
-                    this.inReasoning = true;
+                    const block = this.openBlock(outputIndex, 0, "thinking", item.id);
                     out.push({
                         data: JSON.stringify({
                             type: "content_block_start",
-                            index: this.currentContentBlockIndex,
+                            index: block.blockIndex,
                             content_block: {
                                 type: "thinking",
                                 thinking: "",
@@ -336,12 +356,54 @@ export class AnthropicToResponsesConverter extends BaseConverter {
                 break;
             }
 
+            case "response.content_part.added": {
+                const outputIndex = (data.output_index as number | undefined) ?? 0;
+                const contentIndex = (data.content_index as number | undefined) ?? 0;
+                const itemId = data.item_id as string | undefined;
+                if (!this.blocksByKey.has(`${outputIndex}:${contentIndex}`)) {
+                    const block = this.openBlock(outputIndex, contentIndex, "text", itemId);
+                    out.push({
+                        data: JSON.stringify({
+                            type: "content_block_start",
+                            index: block.blockIndex,
+                            content_block: { type: "text", text: "" },
+                        }),
+                        event: "content_block_start",
+                    });
+                }
+                break;
+            }
+
+            case "response.reasoning_summary_part.added": {
+                const outputIndex = (data.output_index as number | undefined) ?? 0;
+                const summaryIndex = (data.summary_index as number | undefined) ?? 0;
+                const itemId = data.item_id as string | undefined;
+                if (!this.blocksByKey.has(`${outputIndex}:${summaryIndex}`)) {
+                    const block = this.openBlock(outputIndex, summaryIndex, "thinking", itemId);
+                    out.push({
+                        data: JSON.stringify({
+                            type: "content_block_start",
+                            index: block.blockIndex,
+                            content_block: { type: "thinking", thinking: "" },
+                        }),
+                        event: "content_block_start",
+                    });
+                }
+                break;
+            }
+
             case "response.output_text.delta": {
+                const block = this.resolveBlock(
+                    (data.output_index as number | undefined) ?? 0,
+                    (data.content_index as number | undefined) ?? 0,
+                    data.item_id as string | undefined,
+                );
+                if (!block || block.closed) break;
                 out.push({
                     data: JSON.stringify({
                         type: "content_block_delta",
-                        index: this.currentContentBlockIndex,
-                        delta: { type: "text_delta", text: (data as any).delta || "" },
+                        index: block.blockIndex,
+                        delta: { type: "text_delta", text: (data.delta as string | undefined) || "" },
                     }),
                     event: "content_block_delta",
                 });
@@ -349,11 +411,17 @@ export class AnthropicToResponsesConverter extends BaseConverter {
             }
 
             case "response.function_call_arguments.delta": {
+                const block = this.resolveBlock(
+                    (data.output_index as number | undefined) ?? 0,
+                    0,
+                    data.item_id as string | undefined,
+                );
+                if (!block || block.closed) break;
                 out.push({
                     data: JSON.stringify({
                         type: "content_block_delta",
-                        index: this.currentContentBlockIndex,
-                        delta: { type: "input_json_delta", partial_json: (data as any).delta || "" },
+                        index: block.blockIndex,
+                        delta: { type: "input_json_delta", partial_json: (data.delta as string | undefined) || "" },
                     }),
                     event: "content_block_delta",
                 });
@@ -361,11 +429,17 @@ export class AnthropicToResponsesConverter extends BaseConverter {
             }
 
             case "response.reasoning_summary_text.delta": {
+                const block = this.resolveBlock(
+                    (data.output_index as number | undefined) ?? 0,
+                    (data.summary_index as number | undefined) ?? 0,
+                    data.item_id as string | undefined,
+                );
+                if (!block || block.closed) break;
                 out.push({
                     data: JSON.stringify({
                         type: "content_block_delta",
-                        index: this.currentContentBlockIndex,
-                        delta: { type: "thinking_delta", thinking: (data as any).delta || "" },
+                        index: block.blockIndex,
+                        delta: { type: "thinking_delta", thinking: (data.delta as string | undefined) || "" },
                     }),
                     event: "content_block_delta",
                 });
@@ -374,59 +448,44 @@ export class AnthropicToResponsesConverter extends BaseConverter {
 
             case "response.output_text.done":
             case "response.content_part.done":
-                // 不需要特别处理，content_block_stop 会收尾
+                // 不需要特别处理，output_item.done 会统一收尾未关闭的块
                 break;
 
             case "response.function_call_arguments.done": {
-                // function call done → content_block_stop
-                out.push({
-                    data: JSON.stringify({
-                        type: "content_block_stop",
-                        index: this.currentContentBlockIndex,
-                    }),
-                    event: "content_block_stop",
-                });
+                const block = this.resolveBlock(
+                    (data.output_index as number | undefined) ?? 0,
+                    0,
+                    data.item_id as string | undefined,
+                );
+                if (block) this.closeBlock(block, out);
                 break;
             }
 
             case "response.output_item.done": {
-                const item = (data as any).item;
+                const item = data.item as Partial<ResponsesOutputItem> | undefined;
                 if (!item) break;
+                const outputIndex = (data.output_index as number | undefined) ?? 0;
 
-                if (item.type === "message") {
-                    out.push({
-                        data: JSON.stringify({
-                            type: "content_block_stop",
-                            index: this.currentContentBlockIndex,
-                        }),
-                        event: "content_block_stop",
-                    });
-                } else if (item.type === "function_call") {
-                    // 已经在 arguments.done 里处理了 content_block_stop
-                } else if (item.type === "reasoning") {
-                    out.push({
-                        data: JSON.stringify({
-                            type: "content_block_stop",
-                            index: this.currentContentBlockIndex,
-                        }),
-                        event: "content_block_stop",
-                    });
-                    this.inReasoning = false;
+                for (const block of this.blocksByKey.values()) {
+                    if (block.outputIndex === outputIndex) this.closeBlock(block, out);
                 }
                 break;
             }
 
-            case "response.completed": {
-                const resp = (data as any).response;
-                const outputTokens = resp?.usage?.output_tokens || 0;
-                const inputTokensVal = resp?.usage?.input_tokens ?? this.inputTokens;
-                const cacheReadTokens = resp?.usage?.input_tokens_details?.cached_tokens;
-                const nonCachedInputTokens = Math.max(0, inputTokensVal - (cacheReadTokens ?? 0));
+            case "response.completed":
+            case "response.incomplete": {
+                const resp = data.response as Partial<ResponsesNonStreamResponse> | undefined;
+                const finalUsage = this.toAnthropicUsage(resp?.usage);
+                for (const block of this.blocksByKey.values()) this.closeBlock(block, out);
 
                 // 判断 stop_reason
                 let stopReason = "end_turn";
-                if (resp?.output) {
-                    const hasToolUse = resp.output.some((o: any) => o.type === "function_call");
+                if (eventType === "response.incomplete" || resp?.status === "incomplete") {
+                    if (resp?.incomplete_details?.reason !== "content_filter") {
+                        stopReason = "max_tokens";
+                    }
+                } else if (resp?.output) {
+                    const hasToolUse = resp.output.some((o) => o.type === "function_call");
                     if (hasToolUse) stopReason = "tool_use";
                 }
 
@@ -435,11 +494,7 @@ export class AnthropicToResponsesConverter extends BaseConverter {
                     data: JSON.stringify({
                         type: "message_delta",
                         delta: { stop_reason: stopReason },
-                        usage: {
-                            output_tokens: outputTokens,
-                            input_tokens: nonCachedInputTokens,
-                            ...(cacheReadTokens !== undefined ? { cache_read_input_tokens: cacheReadTokens } : {}),
-                        },
+                        usage: finalUsage,
                     }),
                     event: "message_delta",
                 });
@@ -454,6 +509,66 @@ export class AnthropicToResponsesConverter extends BaseConverter {
         return out;
     }
 
+
+    private toAnthropicUsage(usage?: ResponsesNonStreamResponse["usage"]) {
+        const input = usage?.input_tokens ?? this.startUsage?.input_tokens ?? 0;
+        const cached = usage?.input_tokens_details?.cached_tokens ?? this.startUsage?.input_tokens_details?.cached_tokens;
+        return {
+            input_tokens: Math.max(0, input - (cached ?? 0)),
+            output_tokens: usage?.output_tokens ?? 0,
+            ...(cached !== undefined ? { cache_read_input_tokens: cached } : {}),
+        };
+    }
+
+    private closeBlock(block: AnthropicStreamBlockState, out: ProtocolStreamEvent[]): void {
+        if (block.closed) return;
+        block.closed = true;
+        out.push({
+            data: JSON.stringify({ type: "content_block_stop", index: block.blockIndex }),
+            event: "content_block_stop",
+        });
+    }
+
+    private openBlock(
+        outputIndex: number,
+        subIndex: number,
+        type: AnthropicStreamBlockState["type"],
+        itemId?: string,
+    ): AnthropicStreamBlockState {
+        const key = `${outputIndex}:${subIndex}`;
+        const existing = this.blocksByKey.get(key);
+        if (existing) return existing;
+
+        const block: AnthropicStreamBlockState = {
+            blockIndex: this.nextBlockIndex++,
+            outputIndex,
+            subIndex,
+            itemId,
+            type,
+            closed: false,
+        };
+        this.blocksByKey.set(key, block);
+        if (itemId && !this.blockByItemId.has(itemId)) {
+            this.blockByItemId.set(itemId, block);
+        }
+        return block;
+    }
+
+
+    private resolveBlock(
+        outputIndex: number,
+        subIndex: number,
+        itemId?: string,
+    ): AnthropicStreamBlockState | undefined {
+        const byKey = this.blocksByKey.get(`${outputIndex}:${subIndex}`);
+        if (byKey && (!itemId || !byKey.itemId || byKey.itemId === itemId)) {
+            return byKey;
+        }
+        if (itemId) {
+            return this.blockByItemId.get(itemId);
+        }
+        return byKey;
+    }
     private safeParseArgs(args: string): Record<string, unknown> {
         try {
             const parsed = JSON.parse(args);

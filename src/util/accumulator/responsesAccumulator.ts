@@ -28,6 +28,11 @@ interface ResponsesOutputItem {
     role?: string;
     status?: string;
     content: ResponsesContentPart[];
+    call_id?: string;
+    name?: string;
+    arguments?: string;
+    encrypted_content?: string;
+    summary?: Array<{ type: "summary_text"; text: string }>;
 }
 
 /**
@@ -47,6 +52,7 @@ interface ResponsesAccumulatedResponse {
     created_at?: number;
     model?: string;
     status?: string;
+    incomplete_details?: { reason?: string } | null;
     output: ResponsesOutputItem[];
     usage?: ResponsesUsage;
     completed_at?: number;
@@ -98,8 +104,8 @@ export class ResponsesAccumulator extends AccumulatorBase {
             return;
         }
 
-        if (type === "response.output_item.added") {
-            this.handleOutputItemAdded(event.output_index ?? 0, event.item);
+        if (type === "response.output_item.added" || type === "response.output_item.done") {
+            this.applyOutputItem(event.output_index ?? 0, event.item);
             return;
         }
 
@@ -118,14 +124,32 @@ export class ResponsesAccumulator extends AccumulatorBase {
             return;
         }
 
-        if (type === "response.output_item.done") {
-            this.handleOutputItemDone(event.output_index ?? 0, event.item);
+        if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
+            const index = event.output_index ?? 0;
+            this.ensureOutputItem(index);
+            const item = this.response.output[index];
+            if (type.endsWith(".delta")) item.arguments = (item.arguments ?? "") + (event.delta ?? "");
+            else if (typeof event.arguments === "string") item.arguments = event.arguments;
             return;
         }
 
-        if (type === "response.completed") {
+        if (type.startsWith("response.reasoning_summary_")) {
+            const index = event.output_index ?? 0;
+            const summaryIndex = event.summary_index ?? 0;
+            this.ensureOutputItem(index);
+            const summary = this.response.output[index].summary ??= [];
+            while (summary.length <= summaryIndex) summary.push({ type: "summary_text", text: "" });
+            const part = summary[summaryIndex];
+            if (type === "response.reasoning_summary_text.delta") part.text += event.delta ?? "";
+            else if (typeof event.text === "string") part.text = event.text;
+            else if (typeof event.part?.text === "string") part.text = event.part.text;
+            return;
+        }
+
+        if (type === "response.completed" || type === "response.incomplete") {
             this.markCompleted();
             this.handleResponseCompleted(event.response);
+            if (type === "response.incomplete") this.response.status = "incomplete";
             return;
         }
     }
@@ -158,17 +182,11 @@ export class ResponsesAccumulator extends AccumulatorBase {
     }
 
 
-    private handleOutputItemAdded(outputIndex: number, item: Record<string, any> | undefined): void {
-        this.ensureOutputItem(outputIndex);
+    private applyOutputItem(outputIndex: number, item: Partial<ResponsesOutputItem> | undefined): void {
         if (!item) return;
+        this.ensureOutputItem(outputIndex);
         const existing = this.response.output[outputIndex];
-        this.response.output[outputIndex] = {
-            id: item.id ?? existing.id,
-            type: item.type ?? existing.type,
-            role: item.role ?? existing.role,
-            status: item.status ?? existing.status,
-            content: existing.content,
-        };
+        this.response.output[outputIndex] = { ...existing, ...item, content: item.content ?? existing.content };
     }
 
 
@@ -219,22 +237,6 @@ export class ResponsesAccumulator extends AccumulatorBase {
     }
 
 
-    private handleOutputItemDone(outputIndex: number, item: Record<string, any> | undefined): void {
-        if (!item) return;
-        this.ensureOutputItem(outputIndex);
-        const existing = this.response.output[outputIndex];
-
-        this.response.output[outputIndex] = {
-            id: item.id ?? existing.id,
-            type: item.type ?? existing.type,
-            role: item.role ?? existing.role,
-            status: item.status ?? existing.status,
-            // done 事件携带最终 content，直接覆盖
-            content: item.content ?? existing.content,
-        };
-    }
-
-
     /**
      * Responses 原生 usage → 归一化口径（prompt_tokens 总量含缓存 / completion_tokens / cache_read_tokens）
      */
@@ -256,7 +258,10 @@ export class ResponsesAccumulator extends AccumulatorBase {
         if (responseObj.created_at) this.response.created_at = responseObj.created_at;
         if (responseObj.model) this.response.model = responseObj.model;
         if (responseObj.status) this.response.status = responseObj.status;
-        if (responseObj.output) this.response.output = responseObj.output;
+        if (responseObj.incomplete_details !== undefined) this.response.incomplete_details = responseObj.incomplete_details;
+        if (Array.isArray(responseObj.output) && (responseObj.output.length > 0 || this.response.output.length === 0)) {
+            this.response.output = responseObj.output;
+        }
         if (responseObj.usage) this.response.usage = this.toCanonicalUsage(responseObj.usage);
         if (responseObj.completed_at) this.response.completed_at = responseObj.completed_at;
     }
@@ -279,10 +284,10 @@ export class ResponsesAccumulator extends AccumulatorBase {
 
 
     /**
-     * 获取第一个 output item 的纯文本内容
+     * 获取首个消息输出项的纯文本内容，跳过 reasoning / function_call。
      */
     getText(): string {
-        const firstItem = this.response.output[0];
+        const firstItem = this.response.output.find(item => Array.isArray(item?.content) && item.content.length > 0);
         if (!firstItem) return "";
         return firstItem.content
             .filter((p) => p.type === "output_text" || p.text !== undefined)

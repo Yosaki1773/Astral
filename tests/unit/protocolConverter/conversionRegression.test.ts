@@ -43,7 +43,8 @@ describe("cross-protocol error regression", () => {
         const converter = ConverterFactory.create(ApiFormat.RESPONSES, ApiFormat.OPENAI)!;
         const accumulator = new responsesAccumulator.ResponsesAccumulator();
         for (const payload of [
-            { choices: [{ index: 0, delta: { content: "partial" }, finish_reason: "stop" }] },
+            { choices: [{ index: 0, delta: { content: "partial" }, finish_reason: "stop" }], usage: { prompt_tokens: 10 } },
+            { choices: [], usage: { completion_tokens: 3 } },
             { error: { message: "generation failed", code: "server_error" } },
         ]) {
             converter.convertStreamEvent(JSON.stringify(payload)).forEach(event => accumulator.addEvent(event));

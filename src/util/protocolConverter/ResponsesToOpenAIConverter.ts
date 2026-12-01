@@ -7,7 +7,6 @@ import type {
     OpenAIMessage,
     OpenAIContentPart,
     OpenAIStreamError,
-    OpenAITool,
     OpenAIChunk,
     ProtocolStreamEvent,
 } from "./protocolTypes";
@@ -15,6 +14,7 @@ import type {
     ResponsesRequest,
     ResponsesInputItem,
     ResponsesNonStreamResponse,
+    ResponsesOutputItem,
     ResponsesContentPart,
 } from "./responsesTypes";
 import {
@@ -39,19 +39,22 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
     private inputTokens = 0;
     private outputTokens = 0;
     private cacheReadTokens = 0;
+    private createdAt = 0;
     private reasoningActive = false;
     private reasoningItemId = "";
     private reasoningBuf = "";
-    private reasoningIndex = 0;
+    private reasoningOutputIndex = -1;
+    private messageOutputIndex = -1;
+    private nextOutputIndex = 0;
+    private outputOrder: Array<{ kind: "reasoning" } | { kind: "message" } | { kind: "function_call"; toolIndex: number }> = [];
     private funcArgsBuf: Record<number, string> = {};
     private funcNames: Record<number, string> = {};
     private funcCallIds: Record<number, string> = {};
+    private funcOutputIndices: Record<number, number> = {};
+    private closedFuncIndices = new Set<number>();
     private createdEmitted = false;
+    private terminalEmitted = false;
     private finishReason: string | null = null;
-    // 已收到 finish_reason（终止）帧；usage 帧到达后据此生成 response.completed
-    private finishReceived = false;
-    // 已完成 response.completed 生成，防止 usage 帧与 [DONE] 兜底重复触发
-    private completedEmitted = false;
 
     private nextSeq(): number {
         return ++this.seq;
@@ -329,15 +332,14 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
         }
 
         const finishReason = upstreamRes.choices?.[0]?.finish_reason;
-        const status = (finishReason === "stop" || finishReason === "tool_calls")
-            ? "completed"
-            : "failed"; // length/content_filter 等非正常完成，映射为 failed
+        const { status, incompleteDetails } = this.mapFinishReason(finishReason);
 
         return {
             id: responseId,
             object: "response",
-            created_at: Math.floor(Date.now() / 1000),
+            created_at: upstreamRes.created || Math.floor(Date.now() / 1000),
             status,
+            ...(incompleteDetails ? { incomplete_details: incompleteDetails } : {}),
             model: upstreamRes.model,
             output,
             usage: {
@@ -356,18 +358,35 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
 
     // ─── 流式响应转换：OpenAI SSE → Responses SSE ───
 
-    protected doConvertStreamEvent(data: Record<string, unknown>, rawDataStr: string): ProtocolStreamEvent[] {
+    protected doConvertStreamEvent(data: Record<string, unknown>): ProtocolStreamEvent[] {
         const out: ProtocolStreamEvent[] = [];
         const chunk = data as unknown as OpenAIChunk;
+
+        // 上游在流里报错：必须转成 Responses 的 error 事件，客户端和累加器都按它认失败。
+        // 放在最前面：别在报错之前先补发 response.created / response.in_progress。
         const streamError = data as unknown as OpenAIStreamError;
-        const error = streamError.error ?? (streamError.type === "error" ? streamError : null);
-        if (error) {
-            return [{ event: "error", data: JSON.stringify({ type: "error", code: error.code ?? null, message: error.message ?? "Upstream error" }) }];
+        const errorDetail = "error" in streamError
+            ? streamError.error
+            : streamError.type === "error" ? streamError : null;
+        if (errorDetail) {
+            this.terminalEmitted = true;
+            out.push({
+                event: "error",
+                data: JSON.stringify({
+                    type: "error",
+                    code: errorDetail.code ?? null,
+                    message: errorDetail.message ?? "Upstream error",
+                }),
+            });
+            return out;
         }
+
+        if (this.terminalEmitted) return [];
 
         // 首帧：发 response.created + response.in_progress
         if (!this.createdEmitted) {
             this.createdEmitted = true;
+            this.createdAt = chunk.created || Math.floor(Date.now() / 1000);
             if (chunk.model) this.updateModel(chunk.model);
             if (chunk.id) {
                 this.responseId = chunk.id.startsWith("resp_") ? chunk.id : `resp_${chunk.id.replace("chatcmpl-", "")}`;
@@ -380,8 +399,9 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     response: {
                         id: this.responseId,
                         object: "response",
-                        created_at: Math.floor(Date.now() / 1000),
+                        created_at: this.createdAt,
                         status: "in_progress",
+                        model: this.requestModel,
                         output: [],
                     },
                 }),
@@ -403,15 +423,16 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
             if (delta?.reasoning_content) {
                 if (!this.reasoningActive) {
                     this.reasoningActive = true;
-                    this.reasoningItemId = `rs_${this.responseId}_0`;
+                    this.reasoningOutputIndex = this.nextOutputIndex++;
+                    this.outputOrder.push({ kind: "reasoning" });
+                    this.reasoningItemId = `rs_${this.responseId}_${this.reasoningOutputIndex}`;
                     this.reasoningBuf = "";
-                    this.reasoningIndex = 0;
 
                     out.push({
                         data: JSON.stringify({
                             type: "response.output_item.added",
                             sequence_number: this.nextSeq(),
-                            output_index: 0,
+                            output_index: this.reasoningOutputIndex,
                             item: {
                                 id: this.reasoningItemId,
                                 type: "reasoning",
@@ -425,7 +446,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                             type: "response.reasoning_summary_part.added",
                             sequence_number: this.nextSeq(),
                             item_id: this.reasoningItemId,
-                            output_index: 0,
+                            output_index: this.reasoningOutputIndex,
                             summary_index: 0,
                             part: { type: "summary_text", text: "" },
                         }),
@@ -438,7 +459,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                         type: "response.reasoning_summary_text.delta",
                         sequence_number: this.nextSeq(),
                         item_id: this.reasoningItemId,
-                        output_index: 0,
+                        output_index: this.reasoningOutputIndex,
                         summary_index: 0,
                         delta: delta.reasoning_content,
                     }),
@@ -448,12 +469,14 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
             // delta.content → message
             if (delta?.content) {
                 if (!this.messageOpen) {
-                    this.currentMsgId = `msg_${this.responseId}_0`;
+                    this.messageOutputIndex = this.nextOutputIndex++;
+                    this.outputOrder.push({ kind: "message" });
+                    this.currentMsgId = `msg_${this.responseId}_${this.messageOutputIndex}`;
                     out.push({
                         data: JSON.stringify({
                             type: "response.output_item.added",
                             sequence_number: this.nextSeq(),
-                            output_index: 0,
+                            output_index: this.messageOutputIndex,
                             item: {
                                 id: this.currentMsgId,
                                 type: "message",
@@ -472,7 +495,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                             type: "response.content_part.added",
                             sequence_number: this.nextSeq(),
                             item_id: this.currentMsgId,
-                            output_index: 0,
+                            output_index: this.messageOutputIndex,
                             content_index: 0,
                             part: { type: "output_text", text: "" },
                         }),
@@ -486,7 +509,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                         type: "response.output_text.delta",
                         sequence_number: this.nextSeq(),
                         item_id: this.currentMsgId,
-                        output_index: 0,
+                        output_index: this.messageOutputIndex,
                         content_index: 0,
                         delta: delta.content,
                     }),
@@ -500,6 +523,9 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
 
                     if (tc.id && !this.funcCallIds[idx]) {
                         // 新的 tool call
+                        const outIdx = this.nextOutputIndex++;
+                        this.funcOutputIndices[idx] = outIdx;
+                        this.outputOrder.push({ kind: "function_call", toolIndex: idx });
                         this.funcCallIds[idx] = tc.id;
                         this.funcNames[idx] = tc.function?.name || "";
                         this.funcArgsBuf[idx] = "";
@@ -508,7 +534,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                             data: JSON.stringify({
                                 type: "response.output_item.added",
                                 sequence_number: this.nextSeq(),
-                                output_index: idx,
+                                output_index: outIdx,
                                 item: {
                                     id: `fc_${tc.id}`,
                                     type: "function_call",
@@ -522,13 +548,14 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     }
 
                     if (tc.function?.arguments) {
+                        const outIdx = this.funcOutputIndices[idx] ?? idx;
                         this.funcArgsBuf[idx] = (this.funcArgsBuf[idx] || "") + tc.function.arguments;
                         out.push({
                             data: JSON.stringify({
                                 type: "response.function_call_arguments.delta",
                                 sequence_number: this.nextSeq(),
                                 item_id: `fc_${this.funcCallIds[idx]}`,
-                                output_index: idx,
+                                output_index: outIdx,
                                 delta: tc.function.arguments,
                             }),
                         });
@@ -536,44 +563,45 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                 }
             }
 
-            // finish_reason → 记录终止信号，但不立即生成 response.completed。
-            // 正常流中 usage 帧在 finish_reason 之后单独到达，需等 usage 帧后再收尾，
-            // 以拿到准确的 token 计数；若上游无 usage 帧，则由 [DONE] 兜底。
+            // finish_reason → 收尾各 open block
             if (finishReason) {
                 this.finishReason = finishReason;
-                this.finishReceived = true;
+
+                this.closeOutputItems(out);
             }
         }
 
-        // usage 帧 → 累积 token 用量，并在已收到 finish_reason 时生成 response.completed。
-        // include_usage 会让 usage 提前挂在首 chunk（而非最后一帧），但只有配合
-        // finish_reason（真正终止）才能判定完成，避免正文尚未产出时提前结束。
+        // usage 帧仅累积原始字段，不提前结束流（等待 [DONE] 或干净 EOF 统一收尾）
         if (chunk.usage) {
             this.inputTokens = chunk.usage.prompt_tokens ?? this.inputTokens;
             this.outputTokens = chunk.usage.completion_tokens ?? this.outputTokens;
-            const cachedTokens = (chunk.usage as any).prompt_tokens_details?.cached_tokens;
-            if (cachedTokens !== undefined) {
-                this.cacheReadTokens = cachedTokens;
-            }
-            if (this.finishReceived) {
-                this.finishResponse(out);
-            }
+            this.cacheReadTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? this.cacheReadTokens;
         }
 
         return out;
     }
 
+    public override onUpstreamEnd(): ProtocolStreamEvent[] {
+        // 上游给过 finish_reason 却没发 [DONE]：补发终止事件；已发过终止事件则幂等返回空
+        return (this.finishReason !== null && !this.terminalEmitted) ? this.handleDoneEvent() : [];
+    }
 
-    /**
-     * 收尾当前响应：关闭 reasoning/message/function_call 等 open block（补发 *.done 事件），
-     * 并依据 finishReason 生成 response.completed，最后重置流状态。
-     * 由 finish_reason 触发；[DONE] 时由 handleDoneEvent 兜底调用以覆盖上游非正常终止的情况。
-     */
-    private finishResponse(out: ProtocolStreamEvent[]): void {
-        // 幂等：usage 帧与 [DONE] 兜底可能先后触发，仅生成一次 response.completed
-        if (this.completedEmitted) return;
-        this.completedEmitted = true;
 
+    private mapFinishReason(finishReason: string | null | undefined): {
+        status: "completed" | "incomplete";
+        incompleteDetails?: { reason: "max_output_tokens" | "content_filter" };
+    } {
+        if (finishReason === "length") {
+            return { status: "incomplete", incompleteDetails: { reason: "max_output_tokens" } };
+        }
+        if (finishReason === "content_filter") {
+            return { status: "incomplete", incompleteDetails: { reason: "content_filter" } };
+        }
+        return { status: "completed" };
+    }
+
+
+    private closeOutputItems(out: ProtocolStreamEvent[]): void {
         // 收尾 reasoning
         if (this.reasoningActive) {
             out.push({
@@ -581,7 +609,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     type: "response.reasoning_summary_text.done",
                     sequence_number: this.nextSeq(),
                     item_id: this.reasoningItemId,
-                    output_index: 0,
+                    output_index: this.reasoningOutputIndex,
                     summary_index: 0,
                     text: this.reasoningBuf,
                 }),
@@ -591,7 +619,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     type: "response.reasoning_summary_part.done",
                     sequence_number: this.nextSeq(),
                     item_id: this.reasoningItemId,
-                    output_index: 0,
+                    output_index: this.reasoningOutputIndex,
                     summary_index: 0,
                     part: { type: "summary_text", text: this.reasoningBuf },
                 }),
@@ -600,7 +628,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                 data: JSON.stringify({
                     type: "response.output_item.done",
                     sequence_number: this.nextSeq(),
-                    output_index: 0,
+                    output_index: this.reasoningOutputIndex,
                     item: {
                         id: this.reasoningItemId,
                         type: "reasoning",
@@ -618,7 +646,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     type: "response.output_text.done",
                     sequence_number: this.nextSeq(),
                     item_id: this.currentMsgId,
-                    output_index: 0,
+                    output_index: this.messageOutputIndex,
                     content_index: 0,
                     text: this.textBuf,
                 }),
@@ -628,7 +656,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                     type: "response.content_part.done",
                     sequence_number: this.nextSeq(),
                     item_id: this.currentMsgId,
-                    output_index: 0,
+                    output_index: this.messageOutputIndex,
                     content_index: 0,
                     part: { type: "output_text", text: this.textBuf },
                 }),
@@ -637,7 +665,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                 data: JSON.stringify({
                     type: "response.output_item.done",
                     sequence_number: this.nextSeq(),
-                    output_index: 0,
+                    output_index: this.messageOutputIndex,
                     item: {
                         id: this.currentMsgId,
                         type: "message",
@@ -652,14 +680,17 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
         }
 
         // 收尾 function_calls
-        const funcIndices = Object.keys(this.funcCallIds).map(Number).sort((a, b) => a - b);
-        for (const i of funcIndices) {
+        const indices = Object.keys(this.funcCallIds).map(Number).sort((a, b) => a - b);
+        for (const i of indices) {
+            if (this.closedFuncIndices.has(i)) continue;
+            this.closedFuncIndices.add(i);
+            const outIdx = this.funcOutputIndices[i] ?? i;
             out.push({
                 data: JSON.stringify({
                     type: "response.function_call_arguments.done",
                     sequence_number: this.nextSeq(),
                     item_id: `fc_${this.funcCallIds[i]}`,
-                    output_index: i,
+                    output_index: outIdx,
                     arguments: this.funcArgsBuf[i] || "{}",
                 }),
             });
@@ -667,7 +698,7 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                 data: JSON.stringify({
                     type: "response.output_item.done",
                     sequence_number: this.nextSeq(),
-                    output_index: i,
+                    output_index: outIdx,
                     item: {
                         id: `fc_${this.funcCallIds[i]}`,
                         type: "function_call",
@@ -679,101 +710,75 @@ export class ResponsesToOpenAIConverter extends BaseConverter {
                 }),
             });
         }
-
-        // 依据 finishReason 判定状态：length/content_filter 非正常完成，映射为 incomplete
-        const status = (this.finishReason === "stop" || this.finishReason === "tool_calls")
-            ? "completed"
-            : "incomplete";
-
-        const outputArr: any[] = [];
-        if (this.textBuf) {
-            outputArr.push({
-                id: this.currentMsgId,
-                type: "message",
-                status: "completed",
-                content: [{ type: "output_text", text: this.textBuf }],
-                role: "assistant",
-            });
-        }
-        if (this.reasoningBuf) {
-            outputArr.push({
-                id: this.reasoningItemId,
-                type: "reasoning",
-                summary: [{ type: "summary_text", text: this.reasoningBuf }],
-            });
-        }
-        for (const i of funcIndices) {
-            outputArr.push({
-                id: `fc_${this.funcCallIds[i]}`,
-                type: "function_call",
-                status: "completed",
-                arguments: this.funcArgsBuf[i] || "{}",
-                call_id: this.funcCallIds[i],
-                name: this.funcNames[i] || "",
-            });
-        }
-
-        out.push({
-            data: JSON.stringify({
-                type: "response.completed",
-                sequence_number: this.nextSeq(),
-                response: {
-                    id: this.responseId,
-                    object: "response",
-                    created_at: Math.floor(Date.now() / 1000),
-                    status,
-                    model: this.requestModel,
-                    output: outputArr,
-                    usage: {
-                        input_tokens: this.inputTokens,
-                        input_tokens_details: this.cacheReadTokens ? {
-                            cached_tokens: this.cacheReadTokens,
-                        } : undefined,
-                        output_tokens: this.outputTokens,
-                        total_tokens: this.inputTokens + this.outputTokens,
-                    },
-                },
-            }),
-        });
-
-        // reset state
-        this.resetState();
     }
 
-    public override onUpstreamEnd(): ProtocolStreamEvent[] {
-        return this.finishReason !== null ? this.handleDoneEvent() : [];
-    }
 
     protected override handleDoneEvent(): ProtocolStreamEvent[] {
         const out: ProtocolStreamEvent[] = [];
 
-        // 如果还没有生成 response.completed，在 [DONE] 时兜底生成
-        if (this.createdEmitted) {
-            this.finishResponse(out);
+        // 如果还没有生成终止事件，在 [DONE]（或带 finish_reason 的干净 EOF）时统一收尾
+        if (this.createdEmitted && !this.terminalEmitted) {
+            this.closeOutputItems(out);
+
+            // 生成终止事件（response.completed 或 response.incomplete），保持与已发出事件一致的顺序
+            const outputArr: ResponsesOutputItem[] = [];
+            for (const entry of this.outputOrder) {
+                if (entry.kind === "reasoning" && this.reasoningBuf) {
+                    outputArr.push({
+                        id: this.reasoningItemId,
+                        type: "reasoning",
+                        summary: [{ type: "summary_text", text: this.reasoningBuf }],
+                    });
+                } else if (entry.kind === "message" && this.textBuf) {
+                    outputArr.push({
+                        id: this.currentMsgId,
+                        type: "message",
+                        status: "completed",
+                        content: [{ type: "output_text", text: this.textBuf }],
+                        role: "assistant",
+                    });
+                } else if (entry.kind === "function_call") {
+                    const i = entry.toolIndex;
+                    outputArr.push({
+                        id: `fc_${this.funcCallIds[i]}`,
+                        type: "function_call",
+                        status: "completed",
+                        arguments: this.funcArgsBuf[i] || "{}",
+                        call_id: this.funcCallIds[i],
+                        name: this.funcNames[i] || "",
+                    });
+                }
+            }
+
+            const { status, incompleteDetails } = this.mapFinishReason(this.finishReason);
+            const terminalType = status === "incomplete" ? "response.incomplete" : "response.completed";
+
+            out.push({
+                data: JSON.stringify({
+                    type: terminalType,
+                    sequence_number: this.nextSeq(),
+                    response: {
+                        id: this.responseId,
+                        object: "response",
+                        created_at: this.createdAt,
+                        status,
+                        ...(incompleteDetails ? { incomplete_details: incompleteDetails } : {}),
+                        model: this.requestModel,
+                        output: outputArr,
+                        usage: {
+                            input_tokens: this.inputTokens,
+                            output_tokens: this.outputTokens,
+                            total_tokens: this.inputTokens + this.outputTokens,
+                            ...(this.cacheReadTokens ? { input_tokens_details: { cached_tokens: this.cacheReadTokens } } : {}),
+                        },
+                    },
+                }),
+            });
+
+            this.terminalEmitted = true;
+            this.finishReason = null;
         }
 
         return out;
-    }
-
-    private resetState(): void {
-        this.seq = 0;
-        this.currentMsgId = "";
-        this.messageOpen = false;
-        this.contentPartOpen = false;
-        this.textBuf = "";
-        this.inputTokens = 0;
-        this.outputTokens = 0;
-        this.cacheReadTokens = 0;
-        this.reasoningActive = false;
-        this.reasoningItemId = "";
-        this.reasoningBuf = "";
-        this.reasoningIndex = 0;
-        this.funcArgsBuf = {};
-        this.funcNames = {};
-        this.funcCallIds = {};
-        this.createdEmitted = false;
-        this.finishReason = null;
-        this.finishReceived = false;
-        this.completedEmitted = false;
     }
 }
