@@ -20,6 +20,8 @@ const CONFIG_DEFAULTS: Record<string, string> = {
     [ConfigKey.UPSTREAM_HEADERS_TIMEOUT_MS]: "900000",
     [ConfigKey.UPSTREAM_NON_STREAM_TIMEOUT_MS]: "180000",
     [ConfigKey.UPSTREAM_STREAM_IDLE_TIMEOUT_MS]: "180000",
+    [ConfigKey.SSE_MAX_BUFFER_BYTES]: "8388608", // 8 MiB; 0 = 不限
+    [ConfigKey.LLM_MAX_BODY_BYTES]: "33554432", // 32 MiB; 0 = 不限
     [ConfigKey.ORPHAN_RECOVER_THRESHOLD_MS]: "600000",
     // 多租户隔离默认关闭（存量单租户部署迁移后行为与迁移前一致）
     [ConfigKey.MULTI_TENANT_ENABLED]: "false",

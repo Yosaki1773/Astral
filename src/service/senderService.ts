@@ -324,7 +324,7 @@ async function sendRequestToUpstream(
         console.log("upstream response status:", upstreamRes.status);
 
         const isStream =
-            upstreamRes.ok &&
+            upstreamRes.ok && upstreamRes.body !== null &&
             upstreamRes.headers.get("content-type")?.startsWith("text/event-stream");
 
         let preReadText: string | undefined;

@@ -16,7 +16,7 @@ function requireFixture(fileName: string): string {
 
 function parseAnthropicStream(content: string) {
     const accumulator = new anthropicAccumulator.AnthropicAccumulator();
-    const { events, remainingBuffer } = sseEventUtil.splitEvents(content);
+    const { events, remainingBuffer } = sseEventUtil.splitEvents(content, true);
     expect(remainingBuffer.trim()).toBe("");
     for (const event of events) {
         if (event.data) accumulator.addEvent(event);

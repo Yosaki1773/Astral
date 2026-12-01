@@ -12,23 +12,32 @@ interface SplitSSEValidResult {
     remainingBuffer: string;
 }
 
-function splitEvents(buffer: string): SplitSSEValidResult {
-    // SSE 规范允许 \n / \r\n / \r 三种换行，先统一成 \n 再按空行切帧
-    const normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    const rawEvents = normalized.split("\n\n");
-    const remainingBuffer = rawEvents.pop() ?? "";
-    const events = rawEvents
-        .map(parseEvent)
-        .filter((event): event is SSESplitBlock => event !== null);
-    return { events, remainingBuffer };
+function splitEvents(buffer: string, atEnd = false): SplitSSEValidResult {
+    const events: SSESplitBlock[] = [];
+    let frameStart = 0;
+    let lineStart = 0;
+    for (let i = 0; i < buffer.length; i++) {
+        if (buffer[i] !== "\r" && buffer[i] !== "\n") continue;
+        // 尾部 CR 可能是下一段 CRLF 的一半；只解析已经确定的行界。
+        if (!atEnd && buffer[i] === "\r" && i === buffer.length - 1) break;
+        const lineEnd = i;
+        if (buffer[i] === "\r" && buffer[i + 1] === "\n") i++;
+        if (lineEnd === lineStart) {
+            const event = parseEvent(buffer.slice(frameStart, lineEnd));
+            if (event) events.push(event);
+            frameStart = i + 1;
+        }
+        lineStart = i + 1;
+    }
+    return { events, remainingBuffer: buffer.slice(frameStart) };
 }
 
 
 function parseEvent(event: string): SSESplitBlock | null {
-    const lines = event.split("\n");
+    const lines = event.split(/\r\n|\r|\n/);
     const data = lines
         .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
+        .map((line) => line.slice(line[5] === " " ? 6 : 5))
         .join("\n");
 
     // 无 data：

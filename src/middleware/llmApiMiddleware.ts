@@ -1,5 +1,6 @@
 import { Context, MiddlewareHandler } from "hono";
-import { ApiFormat, FailedCode, UserStatus } from "../constants";
+import { ApiFormat, ConfigKey, FailedCode, UserStatus } from "../constants";
+import configService from "../service/configService";
 import userService from "../service/userService";
 import llmRequestService from "../service/llmRequestService";
 import recordService from "../service/recordService";
@@ -29,6 +30,35 @@ function extractLlmToken(c: Context): string {
         401,
         "authentication_error",
     );
+}
+
+
+async function readLlmRequestBody(c: Context): Promise<string> {
+    const limit = await configService.getNumber(ConfigKey.LLM_MAX_BODY_BYTES);
+    if (limit <= 0) return c.req.text();
+
+    const tooLarge = () => new customError.AppError("Request body too large", 413, "invalid_request_error");
+    if (Number(c.req.header("Content-Length")) > limit) throw tooLarge();
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) return "";
+
+    const decoder = new TextDecoder();
+    let size = 0;
+    let body = "";
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) return body + decoder.decode();
+            size += value.byteLength;
+            if (size > limit) {
+                void reader.cancel().catch(() => {});
+                throw tooLarge();
+            }
+            body += decoder.decode(value, { stream: true });
+        }
+    } finally {
+        reader.releaseLock();
+    }
 }
 
 
@@ -76,7 +106,7 @@ const requireLlmRequestContext = (format: ApiFormat): MiddlewareHandler => {
         const scope = await resolveScopeForUser(user, c.req.header("X-Tenant-ID"));
         c.set("tenantScope", scope);
 
-        const body = await c.req.text();
+        const body = await readLlmRequestBody(c);
         const modelName = parseLlmRequestBody(body);
         const { modelConfig } = await llmRequestService.resolveContext(
             user.id,

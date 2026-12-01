@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { Context } from "hono";
 import { streamSSE, SSEStreamingApi } from "hono/streaming";
 import { StatusCode } from "hono/utils/http-status";
@@ -101,6 +102,7 @@ async function runSSELoop(
 
     // 相邻 chunk 空闲超时：超时置 UPSTREAM_TIMEOUT 并取消上游 body
     const idleTimeoutMs = await configService.getNumber(ConfigKey.UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+    const maxBufferBytes = await configService.getNumber(ConfigKey.SSE_MAX_BUFFER_BYTES);
 
     // 客户端断开感知：直接订阅客户端信号，已断开则立即触发
     const unsubscribeClientAbort = abortTimeoutUtil.onSignalAbort(c.req.raw.signal, () => {
@@ -136,50 +138,40 @@ async function runSSELoop(
         }
     }
 
+    async function consumeText(chunk: string, atEnd = false): Promise<void> {
+        if (chunk) streamLogService.appendStreamLog(logStream, chunk);
+        const split = sseEventUtil.splitEvents(buffer + chunk, atEnd);
+        buffer = split.remainingBuffer;
+        for (const event of split.events) {
+            if (event.comment) {
+                await writeEventToClient(stream, event);
+                continue;
+            }
+            await deliverClientEvents(opts.converter
+                ? opts.converter.convertStreamEvent(event.data, event.event, event.id)
+                : [event]);
+        }
+        if (maxBufferBytes > 0 && buffer.length * 3 > maxBufferBytes && Buffer.byteLength(buffer) > maxBufferBytes) {
+            markFailure(FailedCode.SSE_PARSE_ERROR, `上游 SSE 未完成帧超过缓冲上限（${maxBufferBytes} 字节）`);
+        }
+    }
+
     try {
         while (true) {
             const result = await abortTimeoutUtil.readChunk(upstreamReader, idleTimeoutMs);
             if (result.done) {
-                const finalChunk = decoder.decode();
-                if (finalChunk) {
-                    streamLogService.appendStreamLog(logStream, finalChunk);
-                    buffer += finalChunk;
-                }
-
-                // A non-empty remainder lacks the SSE event delimiter and is a truncated frame.
-                if (buffer.trim()) {
-                    markFailure(FailedCode.SSE_PARSE_ERROR, null);
-                    break;
-                }
-
-                // 上游干净结束（EOF，不是超时/断开）：部分 OpenAI 兼容上游会给全内容、finish_reason
-                // 与 usage，却省略冗余的 [DONE] 直接关连接。此时数据是完整的，交给协议侧各自收尾。
+                if (failedCode !== null) break;
+                await consumeText(decoder.decode(), true);
+                // 非空残帧不是正常 EOF，不替它合成终止事件。
+                if (buffer.trim()) markFailure(FailedCode.SSE_PARSE_ERROR, null);
+                if (failedCode !== null) break;
                 const tailEvents = opts.converter ? opts.converter.onUpstreamEnd() : [];
                 await deliverClientEvents(tailEvents);
                 accumulator.onUpstreamEnd();
                 break;
             }
 
-            const chunk = decoder.decode(result.value, { stream: true });
-            streamLogService.appendStreamLog(logStream, chunk);
-            buffer += chunk;
-
-            const splitResult = sseEventUtil.splitEvents(buffer);
-            buffer = splitResult.remainingBuffer;
-
-            for (const upstreamEvent of splitResult.events) {
-                // 心跳等注释事件：无 data、不做协议转换与累加，原样透传保持下游 SSE 连接活跃
-                if (upstreamEvent.comment) {
-                    await writeEventToClient(stream, upstreamEvent);
-                    continue;
-                }
-
-                const clientEvents = opts.converter
-                    ? opts.converter.convertStreamEvent(upstreamEvent.data, upstreamEvent.event, upstreamEvent.id)
-                    : [upstreamEvent];
-
-                await deliverClientEvents(clientEvents);
-            }
+            await consumeText(decoder.decode(result.value, { stream: true }));
 
             // 逻辑上已经结束——正常收尾（收到终止标记）或已出错——就不必再等上游关连接了，
             // 立即收尾。否则上游发完终止标记后挂着不断开时，客户端要等空闲超时（默认 180s）
@@ -217,7 +209,8 @@ function finalizeStreamResult(
     user: SgUser,
     state: StreamRunResult,
 ): void {
-    let { accumulator, failedCode, errorMessage } = state;
+    const { accumulator, errorMessage } = state;
+    let { failedCode } = state;
 
     runInBackgroundUtil.runInBackground(c, async () => {
         // 已完整接收即视为成功：即使随后连接断开，也可能只是客户端拿到完整结果后提前关闭
@@ -307,9 +300,25 @@ export async function handleNonStreamResponse(
     converter: BaseConverter | null = null,
     preReadText?: string,
 ): Promise<Response> {
+    const statusCode = upstreamRes.status as StatusCode;
+    if (statusCode === 204 || statusCode === 205 || statusCode === 304) {
+        const endedAt = Date.now();
+        const status = upstreamRes.ok ? SgRecordStatus.SUCCESS : SgRecordStatus.FAILED;
+        await recordService.update(record.id, {
+            response_data: null, status, usage: null, cost: 0,
+            ...(upstreamRes.ok ? {} : { failed_code: FailedCode.UPSTREAM_ERROR }),
+            end_at: new Date(endedAt), first_token_latency: endedAt - record.created_at.getTime(),
+        });
+        await requestActivityService.append(record.id, RequestActivityStage.RESULT,
+            upstreamRes.ok ? "上游返回无正文成功响应" : "上游返回无正文非成功响应",
+            { status, upstream_status: statusCode }, upstreamRes.ok ? ActivityLevel.INFO : ActivityLevel.ERROR);
+        const response = c.body(null, statusCode);
+        response.headers.delete("Content-Type");
+        return response;
+    }
+
     // 空正文也是已读值，不能再次消费原 Response。
     const responseText = preReadText !== undefined ? preReadText : await readNonStreamResponseText(c, upstreamRes, record);
-    const statusCode = upstreamRes.status as StatusCode;
 
     if (!upstreamRes.ok) {
         console.error("[responseHandlerService] Upstream non-stream error response:", {
@@ -371,10 +380,36 @@ export async function handleNonStreamResponse(
         return c.body(responseText);
     }
 
+    let responseJson: Dict | null = null;
+    try {
+        const parsed: unknown = JSON.parse(responseText);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) responseJson = parsed as Dict;
+    } catch {
+        // 上游 HTML、空正文或截断的 JSON 不能记为成功。
+    }
+    if (!responseJson) {
+        const endedAt = Date.now();
+        await recordService.update(record.id, {
+            response_data: responseText,
+            status: SgRecordStatus.FAILED,
+            failed_code: FailedCode.UPSTREAM_ERROR,
+            usage: null,
+            cost: 0,
+            end_at: new Date(endedAt),
+            first_token_latency: endedAt - record.created_at.getTime(),
+        });
+        await requestActivityService.append(record.id, RequestActivityStage.RESULT, "上游返回非 JSON 响应", {
+            upstream_status: statusCode,
+            content_type: upstreamRes.headers.get("content-type"),
+        }, ActivityLevel.ERROR);
+        c.status(statusCode);
+        c.header("Content-Type", upstreamRes.headers.get("content-type") || "application/json");
+        return c.body(responseText);
+    }
+
     let clientResponseText = responseText;
     if (converter) {
         try {
-            const responseJson = JSON.parse(responseText);
             const clientRes = converter.convertResponse(responseJson);
             clientResponseText = JSON.stringify(clientRes);
         } catch (e) {
@@ -388,8 +423,7 @@ export async function handleNonStreamResponse(
 
     let normalizedUsage: ReturnType<typeof usageUtils.normalizeUsage> | null = null;
     try {
-        const responseJson = JSON.parse(responseText);
-        normalizedUsage = usageUtils.normalizeUsage(upstreamFormat, responseJson.usage);
+        normalizedUsage = usageUtils.normalizeUsage(upstreamFormat, responseJson.usage as Dict | null | undefined);
     } catch (e) {
         console.log("Failed to parse response for token stats:", e);
     }
@@ -399,7 +433,7 @@ export async function handleNonStreamResponse(
         ? usageUtils.calculateCost(model, normalizedUsage.promptTokens, normalizedUsage.outputTokens, normalizedUsage.cacheReadTokens)
         : 0;
 
-    const recordStatus = statusCode === 200 ? SgRecordStatus.SUCCESS : SgRecordStatus.FAILED;
+    const recordStatus = SgRecordStatus.SUCCESS; // 非 2xx 与协议失败已在上面返回。
     // 非流式：首 token 时间 = 整体响应耗时
     const endedAt = Date.now();
     await recordService.update(record.id, {
@@ -440,7 +474,7 @@ export async function handleStreamResponse(
     model: SgModel,
     user: SgUser,
     format: ApiFormat,
-    upstreamFormat: ApiFormat = format,
+    _upstreamFormat: ApiFormat = format,
     converter: BaseConverter | null = null,
     expectedChoiceCount = 1,
 ): Promise<Response> {

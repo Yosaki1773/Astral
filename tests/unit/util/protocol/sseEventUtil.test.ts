@@ -39,7 +39,32 @@ describe("sseEventUtil", () => {
 
     it("should return null for events without data", () => {
         expect(sseEventUtil.parseEvent("event: ping")).toBeNull();
-        expect(sseEventUtil.parseEvent("data:   ")).toBeNull();
+    });
+
+    it("strips only the first separator space from each data line", () => {
+        expect(sseEventUtil.parseEvent("data:   first  \ndata:   ")?.data).toBe("  first  \n  ");
+    });
+
+    it("keeps a split CRLF in the middle of a data frame", () => {
+        const first = sseEventUtil.splitEvents("data: one\r");
+        expect(first.events).toEqual([]);
+        expect(first.remainingBuffer).toBe("data: one\r");
+        expect(sseEventUtil.splitEvents(first.remainingBuffer + "\ndata: two\n\n").events)
+            .toEqual([{ data: "one\ntwo" }]);
+    });
+
+    it("splits mixed LF, CRLF and bare CR identically when fed a character at a time", () => {
+        const source = "id: one\r\ndata: a\r\ndata: b\n\r: ping\r\rdata: c\n\n";
+        let remaining = "";
+        const events = [];
+        for (const char of source) {
+            const result = sseEventUtil.splitEvents(remaining + char);
+            events.push(...result.events);
+            remaining = result.remainingBuffer;
+        }
+        events.push(...sseEventUtil.splitEvents(remaining, true).events);
+        expect(events).toEqual([{ id: "one", data: "a\nb" }, { data: "", comment: ": ping" }, { data: "c" }]);
+        expect(sseEventUtil.splitEvents("data: last\r\r", true).events).toEqual([{ data: "last" }]);
     });
 
     it("should split CRLF-framed events (\\r\\n line endings)", () => {
