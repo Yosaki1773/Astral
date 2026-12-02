@@ -1601,6 +1601,7 @@ function handleOpenAIChatHangBody(req: IncomingMessage, res: ServerResponse): vo
             "Cache-Control": "no-cache",
             Connection: "keep-alive",
         });
+        res.flushHeaders();
         // Hang indefinitely — never write the response body or close
     });
 }

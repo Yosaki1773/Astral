@@ -510,6 +510,7 @@ async function sendRequest(
         let lastFailure: Response | null = null;
         // 记录最后一次失败对应的失败码：全部上游耗尽时（lastFailure 非空）用其标记 record，区分「限流耗尽」与「网络/HTTP 失败」
         let lastFailureCode: string | null = null;
+        let lastFailureText: string | undefined;
 
         let preferred: ModelRoutingResult | undefined;
         let lastPrepared: PreparedAttempt | undefined;
@@ -569,6 +570,7 @@ async function sendRequest(
                     ...(exhausted
                         ? (lastFailureCode ? { failed_code: lastFailureCode } : {})
                         : { failed_code: FailedCode.NO_AVAILABLE_UPSTREAM }),
+                    ...(exhausted && lastFailureText !== undefined ? { response_data: lastFailureText } : {}),
                     end_at: new Date(),
                 });
                 await requestActivityService.append(
@@ -646,6 +648,7 @@ async function sendRequest(
                             retryable = false;
                             lastFailure = buildRateLimitResponse(c, e);
                             lastFailureCode = FailedCode.RATE_LIMIT_EXCEEDED;
+                            lastFailureText = undefined;
                             c.status(200);
                             continue;
                         }
@@ -726,6 +729,7 @@ async function sendRequest(
                     retryable = transient;
                     retryDelay = prepared?.retryAfterMs ?? 0;
                     lastFailureCode = tagged?.failedCode ?? FailedCode.UPSTREAM_ERROR;
+                    lastFailureText = tagged ? abortTimeoutUtil.describeError(tagged) : undefined;
                     lastFailure = !lastPrepared && !session.autoEnabled ? buildUpstreamFailureResponse(c, e) : null;
                     if (!failoverEnabled) {
                         if (session.autoEnabled && transient) { preferred = routingResult; deferRound(); continue; }
@@ -777,6 +781,7 @@ async function sendRequest(
                 code,
                 {
                     message: "请求处理异常",
+                    ...(session && code !== null ? { response_data: abortTimeoutUtil.describeError(error) } : {}),
                     detail: {
                         error: error instanceof Error ? error.message : String(error),
                     },

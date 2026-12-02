@@ -21,6 +21,7 @@ import modelFixtures from "../../fixtures/modelFixtures";
 
 const MOCK_BASE = config.UPSTREAM_CONFIG.mock.url; // e.g. http://localhost:9999
 const SHORT_TIMEOUT = "2000";
+const NON_STREAM_TIMEOUT = "3000"; // 与响应头超时不同，确保正文挂起不会被响应头超时冒充
 
 let testUserToken: string;
 let adminToken: string;
@@ -39,12 +40,12 @@ describe("Upstream Timeout & Orphan Recovery", () => {
         await dbHelper.truncate();
         adminToken = await setupAdminUser();
 
-        // 缩短上游超时与孤儿回收阈值，让超时在 2s 内触发（默认值为秒/分钟级）
+        // 缩短上游超时与孤儿回收阈值，让超时在 2–3s 内触发（默认值为秒/分钟级）
         const configResponse = await requestHelper.put(
             "/config.json",
             {
                 upstream_headers_timeout_ms: SHORT_TIMEOUT,
-                upstream_non_stream_timeout_ms: SHORT_TIMEOUT,
+                upstream_non_stream_timeout_ms: NON_STREAM_TIMEOUT,
                 upstream_stream_idle_timeout_ms: SHORT_TIMEOUT,
                 orphan_recover_threshold_ms: SHORT_TIMEOUT,
             },
@@ -181,7 +182,7 @@ describe("Upstream Timeout & Orphan Recovery", () => {
 
         expect(record.status).toBe("failed");
         expect(record.failed_code).toBe("upstream_timeout");
-        expect(record.response_data).toContain(`${SHORT_TIMEOUT}ms`);
+        expect(record.response_data).toContain(`${NON_STREAM_TIMEOUT}ms`);
     }, 15000);
 
 
@@ -249,7 +250,7 @@ describe("Upstream Timeout & Orphan Recovery", () => {
                 signal: ac.signal,
             } as any);
 
-            // 等网关进入「读上游 body」阶段后再断开客户端（在上游 body 超时 2s 之前断开）
+            // 等网关进入「读上游 body」阶段后再断开客户端（在上游 body 超时 3s 之前断开）
             await new Promise((resolve) => setTimeout(resolve, 600));
             ac.abort();
             try {
