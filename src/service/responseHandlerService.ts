@@ -37,10 +37,27 @@ interface StreamRunResult {
 }
 
 
+type StreamFrame = ProtocolStreamEvent & { comment?: string };
+
+interface StreamPrelude {
+    reader: ReadableStreamDefaultReader<Uint8Array>;
+    decoder: TextDecoder;
+    accumulator: AccumulatorBase;
+    frames: StreamFrame[];
+    buffer: string;
+    raw: string;
+    ended: boolean;
+    pending?: Promise<ReadableStreamReadResult<Uint8Array>>;
+    errorCode: string | null;
+    detach: () => void;
+    discard: () => void;
+}
+
 interface RunSSELoopOptions {
     recordId: number;
     accumulator: AccumulatorBase;
     converter: BaseConverter | null;
+    prelude?: StreamPrelude;
 }
 
 // 流式读循环日志前缀（runSSELoop 只被 handleStreamResponse 一处调用，直接固化）
@@ -88,10 +105,10 @@ async function runSSELoop(
     logStream: WriteStream | null,
     opts: RunSSELoopOptions,
 ): Promise<StreamRunResult> {
-    const { accumulator } = opts;
-    const upstreamReader = upstreamRes.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
+    const { accumulator, prelude } = opts;
+    const upstreamReader = prelude?.reader ?? upstreamRes.body!.getReader();
+    const decoder = prelude?.decoder ?? new TextDecoder();
+    let buffer = prelude?.buffer ?? "";
     let failedCode: string | null = null;
     let errorMessage: string | null = null;
     const markFailure = (code: FailedCode, message: string | null): void => {
@@ -157,8 +174,21 @@ async function runSSELoop(
     }
 
     try {
-        while (true) {
-            const result = await abortTimeoutUtil.readChunk(upstreamReader, idleTimeoutMs);
+        if (prelude) {
+            if (prelude.raw) streamLogService.appendStreamLog(logStream, prelude.raw);
+            for (const frame of prelude.frames) await writeEventToClient(stream, frame);
+            previewDirty = prelude.frames.length > 0;
+            if (accumulator.isErrored()) {
+                markFailure(accumulator.isParseFailed() ? FailedCode.SSE_PARSE_ERROR : FailedCode.UPSTREAM_ERROR, null);
+            }
+        }
+        let pending = prelude?.pending;
+        let ended = prelude?.ended;
+        while (failedCode === null && !accumulator.isCompleted()) {
+            const result = ended ? { done: true as const, value: undefined }
+                : await (pending ?? abortTimeoutUtil.readChunk(upstreamReader, idleTimeoutMs));
+            pending = undefined;
+            ended = false;
             if (result.done) {
                 if (failedCode !== null) break;
                 await consumeText(decoder.decode(), true);
@@ -194,6 +224,7 @@ async function runSSELoop(
     // 等待已启动的快照写入，防止它在最终落库后回写旧的部分回复。
     if (previewWrite) await previewWrite;
     unsubscribeClientAbort();
+    if (prelude) void upstreamReader.cancel().catch(() => {});
     return { accumulator, failedCode, errorMessage };
 }
 
@@ -208,11 +239,20 @@ function finalizeStreamResult(
     model: SgModel,
     user: SgUser,
     state: StreamRunResult,
+    onFinalized?: () => Promise<void>,
 ): void {
     const { accumulator, errorMessage } = state;
     let { failedCode } = state;
 
     runInBackgroundUtil.runInBackground(c, async () => {
+        try {
+            await persist();
+        } finally {
+            await onFinalized?.();
+        }
+    });
+
+    async function persist(): Promise<void> {
         // 已完整接收即视为成功：即使随后连接断开，也可能只是客户端拿到完整结果后提前关闭
         // （客户端断开 / 上游超时不置 errored，不该覆盖成功）；标志语义见 AccumulatorBase
         if (accumulator.isCompleted()) {
@@ -264,7 +304,7 @@ function finalizeStreamResult(
 
         // ③ 统一收尾（null 表示无附加参数，交由 markFailed 默认处理）
         await recordService.markFailed(record.id, failedCode, failedOptions);
-    });
+    }
 }
 
 
@@ -464,6 +504,77 @@ export async function handleNonStreamResponse(
 }
 
 
+function createAccumulator(format: ApiFormat, expectedChoices: number): AccumulatorBase {
+    if (format === ApiFormat.ANTHROPIC) return new anthropicAccumulator.AnthropicAccumulator();
+    if (format === ApiFormat.RESPONSES) return new responsesAccumulator.ResponsesAccumulator();
+    return new openaiChatAccumulator.OpenAIChatAccumulator(expectedChoices);
+}
+
+
+/** 前读只保留有限前导数据，不提交下游头，也不持久化被放弃的尝试。 */
+async function probeUpstreamStream(
+    upstream: Response, clientFormat: ApiFormat, upstreamFormat: ApiFormat, converter: BaseConverter | null,
+    signal: AbortSignal, expectedChoices: number,
+): Promise<StreamPrelude> {
+    const idleMs = await configService.getNumber(ConfigKey.UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+    const bufferLimit = await configService.getNumber(ConfigKey.SSE_MAX_BUFFER_BYTES);
+    signal.throwIfAborted();
+    const reader = upstream.body!.getReader();
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    const detach = abortTimeoutUtil.onSignalAbort(signal, cancel);
+    const prelude: StreamPrelude = {
+        reader, decoder: new TextDecoder(), accumulator: createAccumulator(clientFormat, expectedChoices),
+        frames: [], buffer: "", raw: "", ended: false, errorCode: null,
+        detach,
+        discard: () => { detach(); cancel(); },
+    };
+    let horizon: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<null>(resolve => { horizon = setTimeout(() => resolve(null), idleMs > 0 ? idleMs : 180_000); });
+    let received = 0;
+    try {
+        while (true) {
+            const read = abortTimeoutUtil.readChunk(reader, idleMs);
+            // Before any valid prelude, the read timeout itself is the failure, not a signal to commit.
+            const result = await Promise.race([read, limit]);
+            signal.throwIfAborted();
+            if (result === null) {
+                if (!prelude.frames.length) throw new abortTimeoutUtil.TaggedError(FailedCode.UPSTREAM_TIMEOUT, "Timed out waiting for an upstream SSE event");
+                prelude.pending = read;
+                return prelude;
+            }
+            prelude.ended = result.done;
+            if (result.value) received += result.value.byteLength;
+            const chunk = result.done ? prelude.decoder.decode() : prelude.decoder.decode(result.value, { stream: true });
+            prelude.raw += chunk;
+            const split = sseEventUtil.splitEvents(prelude.buffer + chunk, prelude.ended);
+            prelude.buffer = split.remainingBuffer;
+            if (bufferLimit > 0 && prelude.buffer.length * 3 > bufferLimit && Buffer.byteLength(prelude.buffer) > bufferLimit) {
+                throw new abortTimeoutUtil.TaggedError(FailedCode.SSE_PARSE_ERROR, "Upstream SSE buffer limit exceeded");
+            }
+            for (const event of split.events) {
+                const wasOutput = prelude.accumulator.isOutputStarted() || prelude.accumulator.isCompleted();
+                const frames: StreamFrame[] = event.comment || !converter ? [event] : converter.convertStreamEvent(event.data, event.event, event.id);
+                for (const frame of frames) {
+                    if (frame.comment || frame.data) prelude.frames.push(frame);
+                    if (!frame.comment && frame.data) prelude.accumulator.addEvent(frame);
+                }
+                if (!wasOutput && prelude.accumulator.isErrored()) {
+                    prelude.errorCode = upstreamFailureUtil.detectStreamFailureCode(upstreamFormat, event.data);
+                    return prelude;
+                }
+            }
+            if (prelude.ended || prelude.accumulator.isCompleted() || prelude.accumulator.isOutputStarted()
+                || prelude.accumulator.isErrored() || received >= 256 * 1024) return prelude;
+        }
+    } catch (error) {
+        prelude.discard();
+        throw error;
+    } finally {
+        clearTimeout(horizon);
+    }
+}
+
+
 /**
  * 流式响应：按客户端协议格式选择累加器（anthropic / responses / openai chat）。
  */
@@ -477,33 +588,42 @@ export async function handleStreamResponse(
     _upstreamFormat: ApiFormat = format,
     converter: BaseConverter | null = null,
     expectedChoiceCount = 1,
+    control?: { prelude: StreamPrelude; beforeCommit: () => void; onFinalized: () => Promise<void> },
 ): Promise<Response> {
     const logStream = await streamLogService.prepareStreamLog(record);
-
-    let accumulator: AccumulatorBase;
-    if (format === ApiFormat.ANTHROPIC) {
-        accumulator = new anthropicAccumulator.AnthropicAccumulator();
-    } else if (format === ApiFormat.RESPONSES) {
-        accumulator = new responsesAccumulator.ResponsesAccumulator();
-    } else {
-        accumulator = new openaiChatAccumulator.OpenAIChatAccumulator(expectedChoiceCount);
-    }
+    const accumulator = control?.prelude.accumulator ?? createAccumulator(format, expectedChoiceCount);
+    try {
+        control?.beforeCommit();
+        control?.prelude.detach();
+    } catch (error) { logStream?.end(); throw error; }
 
     return streamSSE(c, async (stream: SSEStreamingApi) => {
-        const state = await runSSELoop(c, upstreamRes, stream, logStream, {
-            recordId: Number(record.id),
-            accumulator,
-            converter,
-        });
-        console.log(`[responseHandlerService] Stream ended, completed: ${state.accumulator.isCompleted()}, failedCode: ${state.failedCode}`);
-        finalizeStreamResult(c, record, model, user, state);
-        logStream?.end();
+        try {
+            const state = await runSSELoop(c, upstreamRes, stream, logStream, {
+                recordId: Number(record.id),
+                accumulator,
+                converter,
+                prelude: control?.prelude,
+            });
+            console.log(`[responseHandlerService] Stream ended, completed: ${state.accumulator.isCompleted()}, failedCode: ${state.failedCode}`);
+            finalizeStreamResult(c, record, model, user, state, control?.onFinalized);
+        } catch (error) {
+            control?.prelude.discard();
+            try {
+                await recordService.markFailed(record.id, FailedCode.UNKNOWN, { response_data: abortTimeoutUtil.describeError(error) });
+            } finally {
+                await control?.onFinalized();
+            }
+        } finally {
+            logStream?.end();
+        }
     });
 }
 
 
 export default {
     readNonStreamResponseText,
+    probeUpstreamStream,
     handleStreamResponse,
     handleNonStreamResponse,
 };

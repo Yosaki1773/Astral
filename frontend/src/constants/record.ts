@@ -1,3 +1,13 @@
+import type { RetryControl } from '@/types/record';
+
+export const RETRY_PHASE_LABELS: Record<RetryControl['phase'], string> = {
+    requesting: '正在请求上游',
+    retrying: '重试中',
+    waiting: '等待上游尝试',
+    paused: '已暂停后续重试',
+    interrupted: '已挂起',
+};
+
 // 失败原因码 → 中文标签（详情页报错 Tab 与活动日志时间线共用）
 export const FAILED_CODE_LABELS: Record<string, string> = {
     client_disconnected: '客户端断开连接',
@@ -7,6 +17,8 @@ export const FAILED_CODE_LABELS: Record<string, string> = {
     upstream_error: '上游返回错误',
     sse_parse_error: 'SSE 解析失败',
     upstream_timeout: '上游响应超时',
+    retry_timeout: '网关重试超时',
+    retry_cancelled: '管理员已取消',
     no_available_upstream: '无可用上游',
     recovered_orphan: '孤儿记录回收',
     rate_limit_exceeded: '限流拒绝',

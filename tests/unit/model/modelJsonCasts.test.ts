@@ -41,6 +41,12 @@ describe("model JSON custom casts", () => {
         });
     });
 
+    it("defaults automatic retry off for legacy configs and round-trips explicit retry settings", () => {
+        expect(new SgModel().getRoutingConfig().getRetryConfig()).toEqual({ enabled: false, timeout_minutes: 30 });
+        const model = new SgModel({ routing_config: { retry: { enabled: true, timeout_minutes: 12 } } });
+        expect(model.getRoutingConfig().toJSON().retry).toEqual({ enabled: true, timeout_minutes: 12 });
+    });
+
     it("parses load_balance_strategy and defaults to user", () => {
         const explicit = new SgModel({
             routing_config: {

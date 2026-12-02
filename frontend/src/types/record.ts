@@ -11,7 +11,17 @@ export interface RecordUsage {
     cache_creation_tokens?: number | null;
 }
 
+export type RetryAction = 'interrupt' | 'pause' | 'resume' | 'cancel';
+export interface RetryControl {
+    phase: 'requesting' | 'retrying' | 'waiting' | 'paused' | 'interrupted';
+    in_flight: boolean;
+    attempts: number;
+    remaining_ms: number | null;
+    actions: RetryAction[];
+}
+
 export interface Record extends BaseEntity {
+    retry_control?: RetryControl | null;
     user_id: number | null;
     model_id: number | null;
     request_data: string | null;

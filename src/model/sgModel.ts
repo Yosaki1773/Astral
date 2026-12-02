@@ -39,16 +39,25 @@ class ModelFailoverConfig {
     }
 }
 
+interface ModelRetryConfig {
+    enabled: boolean;
+    timeout_minutes: number;
+}
+
+const DEFAULT_RETRY_CONFIG: ModelRetryConfig = { enabled: false, timeout_minutes: 30 };
+
 // @ts-expect-error Sutando .d.ts 声明 static get/set() 无参，运行时传 4 个实参
 class ModelRoutingConfig extends CastsAttributes {
     upstreams: ModelUpstreamConfig[] = [];
     failover: ModelFailoverConfig = new ModelFailoverConfig();
+    retry?: ModelRetryConfig;
     // 负载均衡策略：user = 按用户随机（用户 id 为种子，同用户路由稳定），request = 按请求随机
     load_balance_strategy: "user" | "request" = "user";
 
     constructor(data?: {
         upstreams?: Array<ModelUpstreamConfig | Partial<ModelUpstreamConfig>>;
         failover?: ModelFailoverConfig | Partial<ModelFailoverConfig>;
+        retry?: ModelRetryConfig;
         load_balance_strategy?: "user" | "request";
     }) {
         super();
@@ -64,14 +73,20 @@ class ModelRoutingConfig extends CastsAttributes {
                 ? data.failover
                 : new ModelFailoverConfig(data.failover);
         }
+        if (data?.retry) this.retry = { ...data.retry };
         if (data?.load_balance_strategy === "user" || data?.load_balance_strategy === "request") {
             this.load_balance_strategy = data.load_balance_strategy;
         }
     }
 
+    getRetryConfig(): ModelRetryConfig {
+        return this.retry ?? DEFAULT_RETRY_CONFIG;
+    }
+
     toJSON() {
         return {
             upstreams: this.upstreams.map(upstream => upstream.toJSON()),
+            ...(this.retry ? { retry: this.retry } : {}),
             failover: this.failover.toJSON(),
             load_balance_strategy: this.load_balance_strategy,
         };
@@ -79,7 +94,7 @@ class ModelRoutingConfig extends CastsAttributes {
 
     static get(self: SgModel, key: string, value: string): ModelRoutingConfig {
         let parsed: Record<string, any> = {};
-        try { parsed = value ? JSON.parse(value) : {}; } catch {}
+        try { parsed = value ? JSON.parse(value) : {}; } catch { /* 旧记录沿用默认配置。 */ }
         return new ModelRoutingConfig(parsed);
     }
 
@@ -89,6 +104,7 @@ class ModelRoutingConfig extends CastsAttributes {
         value: ModelRoutingConfig | {
             upstreams?: Array<Partial<ModelUpstreamConfig>>;
             failover?: Partial<ModelFailoverConfig>;
+            retry?: ModelRetryConfig;
             load_balance_strategy?: "user" | "request";
         },
     ): string {
@@ -169,7 +185,7 @@ class SgModel extends Model {
         return Object.values(prices).some(value => typeof value === "number" && value > 0);
     }
 
-    [inspect.custom](depth: number, options: InspectOptions) {
+    [inspect.custom](_depth: number, _options: InspectOptions) {
         return JSON.stringify(this.toData(), null, 2);
     }
 }

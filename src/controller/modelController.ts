@@ -4,7 +4,6 @@ import { ApiFormat } from "../constants";
 import modelManager from "../manager/modelManager";
 import modelService from "../service/modelService";
 import sender from "../service/senderService";
-import userService from "../service/userService";
 import customError from "../customError";
 import { createListResponse, parsePaginationQuery } from "../util/paginationUtil";
 
@@ -53,6 +52,15 @@ function createModelFromRequest(body: unknown): SgModel {
         throw new customError.AppError("routing_mode and routing_config are required");
     }
 
+    const routing = body.routing_config;
+    if (routing && typeof routing === "object" && "retry" in routing) {
+        const retry = routing.retry as Record<string, unknown> | null;
+        if (!retry || typeof retry !== "object" || typeof retry.enabled !== "boolean"
+            || typeof retry.timeout_minutes !== "number" || !Number.isInteger(retry.timeout_minutes)
+            || retry.timeout_minutes < 1 || retry.timeout_minutes > 120) {
+            throw new customError.AppError("retry.enabled must be a boolean and retry.timeout_minutes an integer from 1 to 120");
+        }
+    }
     return new SgModel(body as Record<string, unknown>);
 }
 

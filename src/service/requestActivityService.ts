@@ -1,5 +1,6 @@
 import { RequestActivityStage, ActivityLevel } from "../constants";
 import requestActivityManager from "../manager/requestActivityManager";
+import ormService from "./ormService";
 
 
 export interface RequestActivityEntry {
@@ -12,7 +13,7 @@ export interface RequestActivityEntry {
 
 
 // 追加一条活动消息（读改写，upsert by record_id）
-async function append(
+async function writeActivity(
     recordId: number,
     stage: RequestActivityStage,
     message: string,
@@ -54,6 +55,16 @@ async function append(
     }
 }
 
+
+const pendingWrites = new Map<number, Promise<void>>();
+
+function append(...args: Parameters<typeof writeActivity>): Promise<void> {
+    if (!ormService.isNode) return writeActivity(...args);
+    const id = args[0];
+    const pending = (pendingWrites.get(id) ?? Promise.resolve()).then(() => writeActivity(...args));
+    pendingWrites.set(id, pending);
+    return pending.finally(() => { if (pendingWrites.get(id) === pending) pendingWrites.delete(id); });
+}
 
 async function getByRecordId(recordId: number): Promise<RequestActivityEntry[]> {
     const row = await requestActivityManager.findByRecordId(recordId);

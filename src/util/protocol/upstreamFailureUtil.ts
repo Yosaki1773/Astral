@@ -105,6 +105,19 @@ export function detectUpstreamBodyFailure(
 }
 
 
+function detectStreamFailureCode(format: ApiFormat, data: string): string | null {
+    const event = parseBody(data);
+    if (event?.type === "response.failed" && isRecord(event.response?.error)) {
+        return stringOrNull(event.response.error.code) ?? stringOrNull(event.response.error.type);
+    }
+    const code = detectUpstreamBodyFailure(format, data)?.code;
+    if (code) return code;
+    if (event?.type === "error") return stringOrNull(event.code);
+    return null;
+}
+
+
 export default {
     detectUpstreamBodyFailure,
+    detectStreamFailureCode,
 };

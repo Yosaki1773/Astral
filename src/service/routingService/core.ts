@@ -185,5 +185,6 @@ async function selectUpstream(
 export { ModelRoutingResult };
 export default {
     validateConfig,
+    resolveAvailableCandidates,
     selectUpstream,
 };

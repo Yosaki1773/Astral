@@ -2,7 +2,8 @@ import { SgRecord, RECORD_SUMMARY_COLUMNS } from "../model/sgRecord";
 import { SgRecordStatus, FailedCode, RequestActivityStage, ActivityLevel } from "../constants";
 import billingUtil from "../util/protocol/billingUtil";
 import requestActivityService from "../service/requestActivityService";
-import type { TenantScope } from "../middleware/tenantScopeMiddleware";
+import gatewayRetryService from "../service/gatewayRetryService";
+import ormService from "../service/ormService";
 
 interface RecordListOptions {
     status?: string;
@@ -160,7 +161,7 @@ async function deleteById(recordId: number, tenantId?: number): Promise<boolean>
         q.where("tenant_id", tenantId);
     }
     const record = await q.where("id", recordId).first();
-    if (!record) {
+    if (!record || gatewayRetryService.isActive(recordId)) {
         return false;
     }
 
@@ -178,12 +179,18 @@ async function count(tenantId?: number): Promise<number> {
 }
 
 
-async function deleteAll(tenantId?: number): Promise<void> {
+async function deleteAll(tenantId?: number): Promise<number> {
     const q = SgRecord.query();
     if (tenantId !== undefined) {
         q.where("tenant_id", tenantId);
     }
-    await q.delete();
+    if (ormService.isNode && tenantId !== undefined) {
+        // INIT 尚可能在等待 payload 持久化，尚未登记到控制器。
+        q.whereNot("status", SgRecordStatus.INIT);
+        const active = gatewayRetryService.activeIds(tenantId);
+        if (active.length) q.whereNotIn("id", active);
+    }
+    return Number(await q.delete() || 0);
 }
 
 
@@ -222,18 +229,22 @@ async function recoverOrphans(thresholdMs: number, tenantId?: number): Promise<n
     const orphans = await q.get();
     const rows = orphans.all();
 
+    let recovered = 0;
     for (const row of rows) {
-        await update(Number(row.id), {
+        if (gatewayRetryService.isActive(Number(row.id))) continue;
+        const affected = await updateIfActive(Number(row.id), {
             status: SgRecordStatus.FAILED,
             failed_code: FailedCode.RECOVERED_ORPHAN,
             end_at: new Date(),
         });
+        if (!affected) continue;
+        recovered++;
         await requestActivityService.append(Number(row.id), RequestActivityStage.RESULT, "孤儿记录回收", {
             status: SgRecordStatus.FAILED,
             failed_code: FailedCode.RECOVERED_ORPHAN,
         }, ActivityLevel.WARN);
     }
-    return rows.length;
+    return recovered;
 }
 
 export { RecordUpdateData };

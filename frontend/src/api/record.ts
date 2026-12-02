@@ -1,5 +1,13 @@
 import request from '@/utils/request';
-import type { Record, RecordQuery, RecordListResponse, RecordActivityResponse } from '@/types/record';
+import type { Record, RecordQuery, RecordListResponse, RecordActivityResponse, RequestStatus, RetryAction, RetryControl } from '@/types/record';
+
+export function getRetryControl(id: number): Promise<{ status: RequestStatus; control: RetryControl | null }> {
+    return request.get(`/record/${id}/retry.json`);
+}
+
+export function updateRetryControl(id: number, action: RetryAction): Promise<{ control: RetryControl | null }> {
+    return request.post(`/record/${id}/retry.json`, { action });
+}
 
 export function listRecords(query?: RecordQuery): Promise<RecordListResponse> {
     return request.get('/record/list.json', { params: query });

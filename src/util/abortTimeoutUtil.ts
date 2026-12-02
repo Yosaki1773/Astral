@@ -169,7 +169,16 @@ class TimeoutAbortController {
         if (timeoutMs > 0) {
             this.timer = setTimeout(() => this.abortWith(FailedCode.UPSTREAM_TIMEOUT, `上游响应超时（等待 ${timeoutMs}ms 无响应）`), timeoutMs);
         }
-        this.unsubscribeClient = onSignalAbort(clientAbortSignal, () => this.abortWith(FailedCode.CLIENT_DISCONNECTED, "客户端断开连接，网关已中止上游请求"));
+        this.unsubscribeClient = onSignalAbort(clientAbortSignal, () => {
+            const reason: unknown = clientAbortSignal?.reason;
+            if (isTaggedError(reason)) {
+                if (this.controller.signal.aborted) return;
+                this.taggedError = reason;
+                this.controller.abort(reason);
+                return;
+            }
+            this.abortWith(FailedCode.CLIENT_DISCONNECTED, "客户端断开连接，网关已中止上游请求");
+        });
     }
 
     private abortWith(code: FailedCode, message: string): void {
@@ -188,9 +197,13 @@ class TimeoutAbortController {
         return this.taggedError;
     }
 
+    stopTimer(): void {
+        clearTimeout(this.timer);
+    }
+
     /** 清理定时器与客户端断开监听（在 finally 中调用） */
     dispose(): void {
-        clearTimeout(this.timer);
+        this.stopTimer();
         this.unsubscribeClient();
     }
 }

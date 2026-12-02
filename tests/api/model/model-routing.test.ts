@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { setupAdminUser } from "../../globalSetup";
+import config from "../../config";
 import dbHelper from "../../helpers/dbHelper";
 import requestHelper from "../../helpers/requestHelper";
 import mockHelper from "../../helpers/mockHelper";
@@ -887,11 +888,11 @@ describe("Model multi-upstream routing", () => {
         expect(activity.body.record_id).toBe(recordId);
 
         const stages = activity.body.activities.map((a: any) => a.stage);
-        // 每次尝试 = 路由 → 发起请求 → 结果；切换由序列自然体现（A失败结果 → 路由B），不单独记 failover
+        // 上游失败是一次尝试；只有最终交付结果标为 result。
         expect(stages).toEqual([
             "routing",
             "upstream_attempt",
-            "result",
+            config.TEST_MODE === "node" ? "upstream_attempt" : "result",
             "routing",
             "upstream_attempt",
             "result",

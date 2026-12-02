@@ -23,6 +23,7 @@ export interface ModelFailoverConfig {
 export interface ModelRoutingConfig {
     upstreams: ModelUpstreamConfig[];
     failover: ModelFailoverConfig;
+    retry?: { enabled: boolean; timeout_minutes: number };
     load_balance_strategy?: LoadBalanceStrategy;
 }
 

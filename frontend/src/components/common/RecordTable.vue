@@ -16,6 +16,9 @@
                 <a-tag :color="getStatusColor(record.status)">
                     {{ getStatusText(record.status, record.failed_code) }}
                 </a-tag>
+                <a-tag v-if="record.retry_control" :color="['interrupted', 'paused'].includes(record.retry_control.phase) ? 'orange' : 'blue'">
+                    {{ RETRY_PHASE_LABELS[record.retry_control.phase as RetryControl['phase']] }}
+                </a-tag>
             </template>
             <template v-else-if="column.key === 'token_stats'">
                 <div class="metric-cell">
@@ -86,7 +89,8 @@ import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue';
 import { useRouter } from 'vue-router';
 import { ArrowUpOutlined, ArrowDownOutlined, EyeOutlined } from '@ant-design/icons-vue';
 import { formatDate } from '@/utils/format';
-import type { Record } from '@/types/record';
+import type { Record, RetryControl } from '@/types/record';
+import { RETRY_PHASE_LABELS } from '@/constants/record';
 import dayjs from 'dayjs';
 
 interface Props {

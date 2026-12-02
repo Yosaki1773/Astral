@@ -3,9 +3,12 @@ import { SgRecord } from "../model/sgRecord";
 import recordManager from "../manager/recordManager";
 import recordService from "../service/recordService";
 import configService from "../service/configService";
-import { ConfigKey } from "../constants";
+import { ConfigKey, RequestActivityStage } from "../constants";
 import { parsePaginationQuery } from "../util/paginationUtil";
 import timestampUtil from "../util/timestampUtil";
+import gatewayRetryService, { RETRY_COMMANDS, type RetryCommand } from "../service/gatewayRetryService";
+import customError from "../customError";
+import requestActivityService from "../service/requestActivityService";
 
 function serializeRecord(record: SgRecord) {
     const data = record.toData() as Record<string, unknown>;
@@ -48,7 +51,10 @@ async function listRecords(c: Context) {
     }, scope.tenantId);
 
     return c.json({
-        list: records.map(serializeRecord),
+        list: records.map(record => ({
+            ...serializeRecord(record),
+            retry_control: gatewayRetryService.get(Number(record.id), scope.tenantId)?.snapshot() ?? null,
+        })),
         total,
     });
 }
@@ -82,6 +88,31 @@ async function getRecord(c: Context) {
     return c.json(serializeRecord(record));
 }
 
+async function resolveControlRecord(c: Context) {
+    const scope = c.get("tenantScope")!;
+    const id = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(id) || id <= 0) throw new customError.AppError("Invalid ID", 400);
+    const record = await recordManager.findByIdInTenant(id, scope.tenantId);
+    if (!record) throw new customError.NotFoundError("Record not found");
+    return { record, id, session: gatewayRetryService.get(id, scope.tenantId) };
+}
+
+async function getRetry(c: Context) {
+    const { record, session } = await resolveControlRecord(c);
+    return c.json({ status: record.status, control: session?.snapshot() ?? null });
+}
+
+async function controlRetry(c: Context) {
+    const { id, session } = await resolveControlRecord(c);
+    const body = await c.req.json().catch(() => null) as { action?: RetryCommand } | null;
+    if (!body?.action || !RETRY_COMMANDS.includes(body.action)) throw new customError.AppError("Invalid retry action", 400);
+    if (!session?.command(body.action)) throw new customError.AppError("Request is no longer controllable for this action", 409);
+    await requestActivityService.append(id, RequestActivityStage.UPSTREAM_ATTEMPT, "管理员操作在途请求", {
+        action: body.action, operator_id: c.get("user")?.id,
+    });
+    return c.json({ control: session.snapshot() });
+}
+
 async function deleteRecord(c: Context) {
     const scope = c.get("tenantScope")!;
     const id = parseInt(c.req.param("id"), 10);
@@ -89,6 +120,9 @@ async function deleteRecord(c: Context) {
         return c.json({ error: "Invalid ID" }, 400);
     }
 
+    if (gatewayRetryService.get(id, scope.tenantId)) {
+        return c.json({ error: "Cannot delete an active request" }, 409);
+    }
     const deleted = await recordManager.deleteById(id, scope.tenantId);
     if (!deleted) {
         return c.json({ error: "Record not found" }, 404);
@@ -105,8 +139,7 @@ async function clearPayload(c: Context) {
 
 async function clearAll(c: Context) {
     const scope = c.get("tenantScope")!;
-    const count = await recordManager.count(scope.tenantId);
-    await recordManager.deleteAll(scope.tenantId);
+    const count = await recordManager.deleteAll(scope.tenantId);
     return c.json({ success: true, deleted: count });
 }
 
@@ -126,4 +159,6 @@ export default {
     clearPayload,
     clearAll,
     recoverOrphans,
+    getRetry,
+    controlRetry,
 };

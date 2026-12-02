@@ -210,6 +210,8 @@ app.delete("/record/:id", authMiddleware.requireAdmin, recordController.deleteRe
 
 // Record Activity (需要管理员权限，独立控制器 recordActivityController)
 app.get("/record/:id/activity.json", authMiddleware.requireAdmin, recordActivityController.getRecordActivity);
+app.get("/record/:id/retry.json", authMiddleware.requireAdmin, recordController.getRetry);
+app.post("/record/:id/retry.json", authMiddleware.requireAdmin, recordController.controlRetry);
 
 // Stats (需要管理员权限)
 app.get("/stats/dashboard.json", authMiddleware.requireAdmin, statsController.dashboardStats);

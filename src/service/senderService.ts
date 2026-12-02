@@ -5,7 +5,7 @@ import { SgVendor } from "../model/sgVendor";
 import { SgRecord } from "../model/sgRecord";
 import recordService from "./recordService";
 import requestActivityService from "./requestActivityService";
-import { SgRecordStatus, ApiFormat, VendorAuthMode, FailedCode, RequestActivityStage, ActivityLevel, ConfigKey, GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT } from "../constants";
+import { SgRecordStatus, ApiFormat, VendorAuthMode, FailedCode, RequestActivityStage, ActivityLevel, ConfigKey, GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT, ModelRoutingMode, UPSTREAM_FAILURE_COOLDOWN_MS } from "../constants";
 import pluginService from "./pluginService";
 import hostService from "./hostService";
 import { ConverterFactory } from "../util/protocolConverter/ConverterFactory";
@@ -22,7 +22,34 @@ import RoutingContext from "./routingService/routingContext";
 import ruleService from "./ruleService";
 import vendorService from "./vendorService";
 import geminiThoughtSignatureUtil from "../util/protocol/geminiThoughtSignatureUtil";
+import gatewayRetryService, { INTERRUPTED, type GatewayRetrySession } from "./gatewayRetryService";
+import ormService from "./ormService";
+import upstreamFailureUtil from "../util/protocol/upstreamFailureUtil";
 
+
+const RETRY_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RETRY_PROTOCOL_CODES = new Set(["rate_limit_error", "rate_limit_exceeded", "overloaded_error", "server_error", "api_unavailable", "service_unavailable", "internal_server_error", "internal_error"]);
+
+interface PreparedAttempt {
+    status: number;
+    failed: boolean;
+    retryable: boolean;
+    retryAfterMs: number;
+    failureBody?: string;
+    stream: boolean;
+    discard: () => void;
+    deliver: (claim: () => void, cleanup: () => Promise<void>) => Promise<Response>;
+}
+
+class PreparedFailure extends Error {
+    constructor(readonly attempt: PreparedAttempt) { super("Upstream attempt failed"); }
+}
+
+function retryAfterMs(value: string | null): number {
+    if (!value) return 0;
+    const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    return Number.isFinite(delay) ? Math.max(0, Math.min(delay, 2_147_483_647)) : 0;
+}
 
 // 可重试的 HTTP 错误响应转成异常，与网络异常汇入同一个失败处理点
 class UpstreamResponseError extends Error {
@@ -84,7 +111,8 @@ async function sendRequestToUpstream(
     upstreamFormat: ApiFormat,
     body: string,
     expectedChoiceCount = 1,
-): Promise<Response> {
+    control?: { session: GatewayRetrySession; signal: AbortSignal },
+): Promise<Response | PreparedAttempt> {
     // 客户端格式与最终上游格式已在 sendRequest 解析好，这里直接使用
     const needsConversion = clientFormat !== upstreamFormat;
 
@@ -251,6 +279,7 @@ async function sendRequestToUpstream(
 
     // 仅重发最终请求；不重跑插件、转换、准入或路由，不修改下一目标使用的原始 body。
     while (true) {
+        control?.signal.throwIfAborted();
         if (c.req.raw.signal.aborted) {
             const error = new abortTimeoutUtil.TaggedError(FailedCode.CLIENT_DISCONNECTED, "客户端断开连接，网关已中止上游请求");
             await recordService.markFailed(recordId, error.failedCode, { response_data: error.message });
@@ -284,74 +313,119 @@ async function sendRequestToUpstream(
             attempt: signatureRetries + 1,
         });
 
-        // fetch 返回后释放响应头阶段监听；body 阶段由 handler 的读取保护接管。
-        const clientAbortCtrl = new abortTimeoutUtil.TimeoutAbortController(headersTimeoutMs, c.req.raw.signal);
-        let upstreamRes: Response;
-        let calledAt: number | undefined;
-        try {
-            // dispatcher 是 Node.js 的 undici 选项；Worker 不注入。
-            const dispatcher = await fetchUtil.getDispatcher(vendor.config);
-            clientAbortCtrl.signal.throwIfAborted();
-            calledAt = Date.now();
-            upstreamRes = await fetch(url, {
-                method: "POST",
-                headers: finalHeaders,
-                body: upstreamBody,
-                signal: clientAbortCtrl.signal,
-                ...(dispatcher ? ({ dispatcher } as unknown as RequestInit) : {}),
-            });
-        } catch (e) {
-            console.error("Upstream fetch failed:", e);
-            const error = clientAbortCtrl.getTaggedError() ?? abortTimeoutUtil.classifyUpstreamFetchError(e);
-            const errorText = abortTimeoutUtil.describeError(error);
-            await recordService.markFailed(recordId, error.failedCode, {
-                stage: RequestActivityStage.UPSTREAM_ATTEMPT,
-                message: "上游请求失败",
-                level: ActivityLevel.ERROR,
-                response_data: errorText,
-                detail: {
-                    vendor_id: vendor.id,
-                    vendor_name: vendor.name,
-                    url,
-                    error: errorText,
-                },
-            });
-            throw error;
-        } finally {
-            clientAbortCtrl.dispose();
-            if (calledAt !== undefined) await vendorService.recordCall(vendor.id, calledAt);
+        const dispatcher = await fetchUtil.getDispatcher(vendor.config);
+        if (control) {
+            do { await control.session.ready(control.signal); } while (!control.session.canDispatch());
+            control.signal.throwIfAborted();
         }
-        console.log("upstream response status:", upstreamRes.status);
-
-        const isStream =
-            upstreamRes.ok && upstreamRes.body !== null &&
-            upstreamRes.headers.get("content-type")?.startsWith("text/event-stream");
-
-        let preReadText: string | undefined;
-        if (!isStream && signatureRetries < GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT) {
-            const repaired = geminiThoughtSignatureUtil.replaceSignatures(upstreamBody, upstreamFormat);
-            if (repaired) {
-                preReadText = await responseHandlerService.readNonStreamResponseText(c, upstreamRes, record);
-                if (geminiThoughtSignatureUtil.isRejectedSignatureError(upstreamRes.status, preReadText)) {
-                    await requestActivityService.append(recordId, RequestActivityStage.UPSTREAM_ATTEMPT, "Gemini 历史签名被拒绝，跳过签名校验后重试", {
+        // 只为真正发出的请求启动响应头计时；body 阶段使用同一尝试的取消信号。
+        const clientAbortCtrl = new abortTimeoutUtil.TimeoutAbortController(headersTimeoutMs, control?.signal ?? c.req.raw.signal);
+        try {
+            let upstreamRes: Response;
+            let calledAt: number | undefined;
+            try {
+                clientAbortCtrl.signal.throwIfAborted();
+                control?.session.dispatched();
+                calledAt = Date.now();
+                upstreamRes = await fetch(url, {
+                    method: "POST",
+                    headers: finalHeaders,
+                    body: upstreamBody,
+                    signal: clientAbortCtrl.signal,
+                    ...(dispatcher ? ({ dispatcher } as unknown as RequestInit) : {}),
+                });
+            } catch (e) {
+                control?.signal.throwIfAborted();
+                console.error("Upstream fetch failed:", e);
+                const error = clientAbortCtrl.getTaggedError() ?? abortTimeoutUtil.classifyUpstreamFetchError(e);
+                const errorText = abortTimeoutUtil.describeError(error);
+                if (!control) await recordService.markFailed(recordId, error.failedCode, {
+                    stage: RequestActivityStage.UPSTREAM_ATTEMPT,
+                    message: "上游请求失败",
+                    level: ActivityLevel.ERROR,
+                    response_data: errorText,
+                    detail: {
                         vendor_id: vendor.id,
-                        upstream_status: upstreamRes.status,
-                        reason: "rejected_thought_signature",
-                        retry_attempt: signatureRetries + 2,
-                        replaced_signatures: repaired.replacedSignatures,
-                    }, ActivityLevel.WARN);
-                    upstreamBody = repaired.body;
-                    signatureRetries++;
-                    continue;
+                        vendor_name: vendor.name,
+                        url,
+                        error: errorText,
+                    },
+                });
+                throw error;
+            } finally {
+                clientAbortCtrl.stopTimer();
+                if (!control) clientAbortCtrl.dispose();
+                if (calledAt !== undefined) await vendorService.recordCall(vendor.id, calledAt);
+            }
+            console.log("upstream response status:", upstreamRes.status);
+
+            const isStream =
+                upstreamRes.ok && upstreamRes.body !== null &&
+                upstreamRes.headers.get("content-type")?.startsWith("text/event-stream");
+
+            let preReadText: string | undefined;
+            if (control && !isStream) {
+                const bodyTimeout = await configService.getNumber(ConfigKey.UPSTREAM_NON_STREAM_TIMEOUT_MS);
+                preReadText = await abortTimeoutUtil.readTextWithTimeoutAndAbort(upstreamRes, bodyTimeout, control.signal);
+                control.signal.throwIfAborted();
+            }
+            if (!isStream && signatureRetries < GEMINI_THOUGHT_SIGNATURE_RETRY_LIMIT) {
+                const repaired = geminiThoughtSignatureUtil.replaceSignatures(upstreamBody, upstreamFormat);
+                if (repaired) {
+                    preReadText ??= await responseHandlerService.readNonStreamResponseText(c, upstreamRes, record);
+                    if (geminiThoughtSignatureUtil.isRejectedSignatureError(upstreamRes.status, preReadText)) {
+                        await requestActivityService.append(recordId, RequestActivityStage.UPSTREAM_ATTEMPT, "Gemini 历史签名被拒绝，跳过签名校验后重试", {
+                            vendor_id: vendor.id,
+                            upstream_status: upstreamRes.status,
+                            reason: "rejected_thought_signature",
+                            retry_attempt: signatureRetries + 2,
+                            replaced_signatures: repaired.replacedSignatures,
+                        }, ActivityLevel.WARN);
+                        upstreamBody = repaired.body;
+                        signatureRetries++;
+                        continue;
+                    }
                 }
             }
-        }
 
-        // 8. 只将最终响应交给 handler，避免可恢复的签名报错提前落为终态失败。
-        if (isStream) {
-            return responseHandlerService.handleStreamResponse(c, upstreamRes, record, modelConfig, user, clientFormat, upstreamFormat, converter, expectedChoiceCount);
+            if (control) {
+                control.signal.throwIfAborted();
+                const wait = retryAfterMs(upstreamRes.headers.get("Retry-After"));
+                if (isStream) {
+                    const prelude = await responseHandlerService.probeUpstreamStream(
+                        upstreamRes, clientFormat, upstreamFormat, converter, control.signal, expectedChoiceCount,
+                    );
+                    return {
+                        status: upstreamRes.status, failed: prelude.accumulator.isErrored(),
+                        retryable: prelude.errorCode !== null && RETRY_PROTOCOL_CODES.has(prelude.errorCode),
+                        retryAfterMs: wait, stream: true,
+                        discard: prelude.discard,
+                        deliver: (beforeCommit, onFinalized) => responseHandlerService.handleStreamResponse(
+                            c, upstreamRes, record, modelConfig, user, clientFormat, upstreamFormat, converter,
+                            expectedChoiceCount, { prelude, beforeCommit, onFinalized },
+                        ),
+                    };
+                }
+                const error = upstreamFailureUtil.detectUpstreamBodyFailure(upstreamFormat, preReadText ?? "");
+                return {
+                    status: upstreamRes.status, failed: !upstreamRes.ok || error !== null,
+                    retryable: RETRY_HTTP_STATUSES.has(upstreamRes.status) || (upstreamRes.ok && error?.code != null && RETRY_PROTOCOL_CODES.has(error.code)),
+                    retryAfterMs: wait, failureBody: !upstreamRes.ok ? preReadText : undefined, stream: false, discard: () => {},
+                    deliver: claim => {
+                        claim();
+                        return responseHandlerService.handleNonStreamResponse(c, upstreamRes, record, modelConfig, user, upstreamFormat, converter, preReadText);
+                    },
+                };
+            }
+
+            // 8. 只将最终响应交给 handler，避免可恢复的签名报错提前落为终态失败。
+            if (isStream) {
+                return responseHandlerService.handleStreamResponse(c, upstreamRes, record, modelConfig, user, clientFormat, upstreamFormat, converter, expectedChoiceCount);
+            }
+            return responseHandlerService.handleNonStreamResponse(c, upstreamRes, record, modelConfig, user, upstreamFormat, converter, preReadText);
+        } finally {
+            clientAbortCtrl.dispose();
         }
-        return responseHandlerService.handleNonStreamResponse(c, upstreamRes, record, modelConfig, user, upstreamFormat, converter, preReadText);
     }
 }
 
@@ -396,6 +470,24 @@ async function sendRequest(
     // 一条用户请求 = 一条 record：进入路由循环前创建一次，跨上游尝试更新同一条记录
     const record = await recordService.create(user.id, modelConfig.id, body, clientFormat, tenantId);
     const recordId = Number(record.id);
+    const session = ormService.isNode && !options.inspect && tenantId !== undefined
+        ? gatewayRetryService.open(recordId, tenantId, modelConfig.getRoutingConfig().getRetryConfig(), c.req.raw.signal)
+        : undefined;
+    let ownsStream = false;
+    async function releaseSession(): Promise<void> { session?.close(); }
+    function claim(signal?: AbortSignal): void {
+        if (session && !session.commit(signal)) throw INTERRUPTED;
+    }
+    async function deliver(attempt: PreparedAttempt, signal?: AbortSignal): Promise<Response> {
+        try {
+            const response = await attempt.deliver(() => claim(signal), releaseSession);
+            ownsStream = attempt.stream;
+            return response;
+        } catch (error) {
+            attempt.discard();
+            throw error;
+        }
+    }
     let expectedChoiceCount = 1;
     if (clientFormat === ApiFormat.OPENAI) {
         try {
@@ -410,7 +502,7 @@ async function sendRequest(
 
     try {
         // 每个原始请求一个路由上下文，记录已用后端，避免重试循环
-        const routingContext = new RoutingContext();
+        let routingContext = new RoutingContext();
         // 失败切换开关在请求内不变，循环外取一次
         const failoverEnabled = modelConfig.getRoutingConfig().failover.enabled;
         // 上游失败全局冷却开关同样请求内不变：false 时失败不标记冷却，每次请求都真实尝试上游
@@ -419,16 +511,31 @@ async function sendRequest(
         // 记录最后一次失败对应的失败码：全部上游耗尽时（lastFailure 非空）用其标记 record，区分「限流耗尽」与「网络/HTTP 失败」
         let lastFailureCode: string | null = null;
 
+        let preferred: ModelRoutingResult | undefined;
+        let lastPrepared: PreparedAttempt | undefined;
+        let retryRound = 0;
+        let retryable = false;
+        let retryDelay = 0;
+        function deferRound(): void {
+            routingContext = new RoutingContext();
+            session?.delay(Math.min(10_000, 250 * 2 ** Math.min(retryRound++, 6)) * (0.8 + Math.random() * 0.2), retryDelay);
+            retryDelay = 0;
+        }
+
         while (true) {
+            if (session) await session.ready();
             let routingResult: ModelRoutingResult;
             try {
-                routingResult = await routingService.selectUpstream(
+                routingResult = preferred ?? await routingService.selectUpstream(
                     modelConfig,
                     clientFormat,
                     routingContext,
                     c,   // 从请求 context 读取用户，供负载均衡"按用户随机"模式做种子
                 );
+                preferred = undefined;
+                session?.check();
             } catch (e) {
+                session?.check();
                 // 路由阶段异常（如配置错误无启用上游）：同样是一次失败请求，不留 init 孤儿记录
                 await recordService.update(recordId, {
                     status: SgRecordStatus.FAILED,
@@ -438,6 +545,23 @@ async function sendRequest(
             }
             // 无可用上游时 selectUpstream 返回上游为 null 的空结果
             if (!routingResult.hasUpstream()) {
+                if (session?.autoEnabled && retryable) {
+                    const candidates = await routingService.resolveAvailableCandidates(modelConfig, clientFormat);
+                    if (candidates.length) {
+                        if (cooldownEnabled && modelConfig.routing_mode !== ModelRoutingMode.SINGLE) {
+                            const delays = candidates.flatMap(candidate => {
+                                if (!candidate.hasUpstream()) return [];
+                                const down = upstreamHealthService.getHealthStatus(candidate.vendor.id, candidate.vendorModelName, candidate.upstreamFormat).lastFailureAt;
+                                return [down === null ? 0 : down + UPSTREAM_FAILURE_COOLDOWN_MS - Date.now()];
+                            });
+                            if (delays.length) session.honorRetryAfter(Math.max(0, Math.min(...delays)));
+                        }
+                        deferRound();
+                        continue;
+                    }
+                }
+                if (lastPrepared) return await deliver(lastPrepared);
+                claim();
                 // 全部后端已用尽（lastFailure 非空）或一开始就无可用上游，都属于一次真实请求，记 FAILED
                 const exhausted = lastFailure !== null;
                 await recordService.update(recordId, {
@@ -458,6 +582,7 @@ async function sendRequest(
                 if (lastFailure) {
                     return lastFailure;
                 }
+                if (session && lastFailureCode) return buildUpstreamFailureResponse(c, "Upstream unavailable");
                 // 一开始就没有可用上游（全部冷却中 / 未启用）
                 throw new customError.AppError("No available upstream", 503);
             }
@@ -466,6 +591,14 @@ async function sendRequest(
             const vendor = routingResult.vendor;
             const vendorModelName = routingResult.vendorModelName;
             const upstreamFormat = routingResult.upstreamFormat;
+            if (session && cooldownEnabled && modelConfig.routing_mode !== ModelRoutingMode.SINGLE) {
+                const lastDown = upstreamHealthService.getHealthStatus(vendor.id, vendorModelName, upstreamFormat).lastFailureAt;
+                if (lastDown !== null) {
+                    const wait = Math.max(0, lastDown + UPSTREAM_FAILURE_COOLDOWN_MS - Date.now());
+                    session.honorRetryAfter(wait);
+                    await session.ready();
+                }
+            }
 
             await requestActivityService.append(recordId, RequestActivityStage.ROUTING, "路由选择", {
                 strategy: modelConfig.routing_mode,
@@ -494,6 +627,7 @@ async function sendRequest(
                 } catch (e) {
                     if (e instanceof customError.AccessDeniedError) {
                         // 403：策略性拒绝与供应商无关，不 failover；标记 record FAILED 后抛出，交给 onError 渲染
+                        claim();
                         await recordService.markFailed(recordId, FailedCode.ACCESS_DENIED, {
                             message: "命中规则被拦截",
                             detail: {
@@ -508,11 +642,14 @@ async function sendRequest(
                         // 429：视为「该上游繁忙」——failover 开启时把 429 存入 lastFailure 继续尝试下一上游
                         //（selectUpstream 已 markTried，自动跳过）；关闭时直接返回 429（返回前标记 record FAILED）
                         if (failoverEnabled) {
+                            lastPrepared = undefined;
+                            retryable = false;
                             lastFailure = buildRateLimitResponse(c, e);
                             lastFailureCode = FailedCode.RATE_LIMIT_EXCEEDED;
                             c.status(200);
                             continue;
                         }
+                        claim();
                         await recordService.markFailed(recordId, FailedCode.RATE_LIMIT_EXCEEDED, {
                             message: "命中规则被拦截",
                             detail: {
@@ -527,6 +664,7 @@ async function sendRequest(
                 }
             }
 
+            const signal = session?.begin();
             try {
                 const response = await sendRequestToUpstream(
                     c,
@@ -539,7 +677,17 @@ async function sendRequest(
                     upstreamFormat,
                     body,
                     expectedChoiceCount,
+                    session && signal ? { session, signal } : undefined,
                 );
+
+                if (!(response instanceof Response)) {
+                    if (signal?.aborted) { response.discard(); signal.throwIfAborted(); }
+                    if (response.failed && (response.status >= 300 || (session?.autoEnabled && response.retryable) || session?.paused)) {
+                        if (response.stream) response.discard();
+                        throw new PreparedFailure(response);
+                    }
+                    return await deliver(response, signal);
+                }
 
                 // 上游返回非成功响应，转成异常统一走下面的失败处理点，尝试下一个上游
                 if (!response.ok) {
@@ -548,6 +696,44 @@ async function sendRequest(
 
                 return response;
             } catch (e: unknown) {
+                session?.check();
+                if (session && (e === INTERRUPTED || signal?.reason === INTERRUPTED)) {
+                    preferred = routingResult;
+                    continue;
+                }
+                const prepared = e instanceof PreparedFailure ? e.attempt : undefined;
+                const tagged = abortTimeoutUtil.isTaggedError(e) ? e : undefined;
+                const transient = prepared?.retryable ?? (tagged !== undefined && [
+                    FailedCode.UPSTREAM_TIMEOUT, FailedCode.UPSTREAM_DISCONNECTED, FailedCode.UPSTREAM_UNREACHABLE,
+                ].includes(tagged.failedCode));
+                if (session && (prepared || tagged)) {
+                    if (transient) session.startBudget();
+                    await requestActivityService.append(recordId, RequestActivityStage.UPSTREAM_ATTEMPT, "上游尝试未成功", {
+                        status: SgRecordStatus.FAILED,
+                        ...(prepared ? { upstream_status: prepared.status, response_body: prepared.failureBody } : { failed_code: tagged?.failedCode }),
+                        retryable: transient,
+                    }, ActivityLevel.WARN);
+                    session.check();
+                    if (signal?.reason === INTERRUPTED || session.paused) {
+                        preferred = routingResult;
+                        session.honorRetryAfter(prepared?.retryAfterMs ?? 0);
+                        continue;
+                    }
+                    if (cooldownEnabled && upstreamHealthService.shouldMarkFailure(prepared?.status ?? null)) {
+                        upstreamHealthService.markFailure(vendor.id, vendorModelName, upstreamFormat);
+                    }
+                    lastPrepared = prepared && !prepared.stream ? prepared : undefined;
+                    retryable = transient;
+                    retryDelay = prepared?.retryAfterMs ?? 0;
+                    lastFailureCode = tagged?.failedCode ?? FailedCode.UPSTREAM_ERROR;
+                    lastFailure = !lastPrepared && !session.autoEnabled ? buildUpstreamFailureResponse(c, e) : null;
+                    if (!failoverEnabled) {
+                        if (session.autoEnabled && transient) { preferred = routingResult; deferRound(); continue; }
+                        if (lastPrepared) return await deliver(lastPrepared, signal);
+                        throw e;
+                    }
+                    continue;
+                }
                 if (c.req.raw.signal.aborted || e instanceof customError.AppError
                     || (abortTimeoutUtil.isTaggedError(e) && e.failedCode === FailedCode.UNKNOWN)) {
                     throw e;
@@ -577,13 +763,18 @@ async function sendRequest(
                     ? upstreamError.response
                     : buildUpstreamFailureResponse(c, e);
                 c.status(200);   // 复位上下文状态，避免上次失败的 error 状态影响下一次尝试
+            } finally {
+                if (signal) session?.endAttempt(signal);
             }
         }
-    } catch (error) {
+    } catch (caught) {
+        let error = caught;
+        try { session?.commit(); } catch (terminal) { error = terminal; }
+        const code = abortTimeoutUtil.isTaggedError(error) ? error.failedCode : null;
         try {
             await recordService.markFailedIfActive(
                 recordId,
-                null,
+                code,
                 {
                     message: "请求处理异常",
                     detail: {
@@ -595,7 +786,13 @@ async function sendRequest(
             console.error("[senderService] Failed to mark active record failed on error:", cleanupError);
         }
 
+        if (code === FailedCode.RETRY_CANCELLED || code === FailedCode.RETRY_TIMEOUT) {
+            throw new customError.AppError((error as Error).message, code === FailedCode.RETRY_TIMEOUT ? 504 : 409, code);
+        }
+        if (session && c.req.raw.signal.aborted) return new Response(null, { status: 499 });
         throw error;
+    } finally {
+        if (!ownsStream) session?.close();
     }
 }
 

@@ -18,6 +18,9 @@ export enum FailedCode {
     INSUFFICIENT_BALANCE = "insufficient_balance",
     // 上游在响应头/响应体阶段僵死（长时间无数据），触发超时兜底
     UPSTREAM_TIMEOUT = "upstream_timeout",
+    RETRY_TIMEOUT = "retry_timeout",
+    RETRY_CANCELLED = "retry_cancelled",
+    UPSTREAM_INTERRUPTED = "upstream_interrupted",
     // 孤儿记录被手动回收时标记
     RECOVERED_ORPHAN = "recovered_orphan",
     // 限流拒绝（429，rate_limit 规则命中且超限）

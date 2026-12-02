@@ -55,6 +55,10 @@ async function updateModel(inputModel: SgModel, scope: TenantScope): Promise<SgM
     assertModelScope(model, scope, true);
 
     const { id: _id, tenant_id: _tenantId, ...updateData } = inputModel.toData();
+    const savedRetry = model.getRoutingConfig().retry;
+    if (savedRetry && !inputModel.getRoutingConfig().retry) {
+        updateData.routing_config = { ...inputModel.getRoutingConfig().toJSON(), retry: savedRetry };
+    }
     model.fill(updateData);
     model.cross_tenant = toBoolean(model.cross_tenant);
 

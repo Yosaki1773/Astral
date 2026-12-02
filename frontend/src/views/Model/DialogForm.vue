@@ -143,6 +143,12 @@
                     :disabled="isView"
                 />
             </a-form-item>
+            <a-form-item label="网关自动重试" extra="仅在响应尚未交付且上游临时失败时重试。关闭不影响管理员手动挂起；重试可能再次消耗上游额度。">
+                <a-switch v-model:checked="formState.retryEnabled" :disabled="isView" aria-label="网关自动重试" />
+            </a-form-item>
+            <a-form-item v-if="formState.retryEnabled" label="重试时间（分钟）" extra="从首次可重试错误开始计算，暂停不计时。可设置 1–120 分钟。">
+                <a-input-number v-model:value="formState.retryMinutes" :min="1" :max="120" :precision="0" :disabled="isView" aria-label="重试时间（分钟）" />
+            </a-form-item>
             <a-form-item v-if="moduleBillingEnabled" label="价格设置">
                 <PriceConfig
                     :prices="formState.prices"
@@ -208,6 +214,8 @@ const formState = reactive({
     load_balance_strategy: 'user' as LoadBalanceStrategy,
     upstreams: [createUpstream()] as ModelUpstreamFormValue[],
     failoverEnabled: true,
+    retryEnabled: false,
+    retryMinutes: 30 as number | null,
     enable: true,
     cross_tenant: false,
     prices: {
@@ -275,6 +283,8 @@ function openModel(model: Model, mode: 'edit' | 'view') {
     formState.enable = Boolean(model.enable);
     formState.cross_tenant = Boolean(model.cross_tenant);
     formState.failoverEnabled = model.routing_config.failover?.enabled ?? true;
+    formState.retryEnabled = model.routing_config.retry?.enabled ?? false;
+    formState.retryMinutes = model.routing_config.retry?.timeout_minutes ?? 30;
     formState.prices = {
         input: model.prices?.input ?? undefined,
         output: model.prices?.output ?? undefined,
@@ -304,6 +314,11 @@ async function handleOk() {
             return;
         }
 
+        const retryMinutes = formState.retryMinutes ?? (formState.retryEnabled ? NaN : 30);
+        if (!Number.isInteger(retryMinutes) || retryMinutes < 1 || retryMinutes > 120) {
+            notifyError('重试时间必须为 1–120 的整数分钟');
+            return;
+        }
         loading.value = true;
         const routingConfig: ModelRoutingConfig = {
             upstreams: formState.upstreams.map(upstream => ({
@@ -312,6 +327,7 @@ async function handleOk() {
                 enabled: upstream.enabled,
             })),
             failover: { enabled: formState.failoverEnabled },
+            retry: { enabled: formState.retryEnabled, timeout_minutes: retryMinutes },
             ...(formState.routing_mode === 'load_balance'
                 ? { load_balance_strategy: formState.load_balance_strategy }
                 : {}),
@@ -354,6 +370,8 @@ function resetForm() {
     formState.load_balance_strategy = 'user';
     formState.upstreams = [createUpstream()];
     formState.failoverEnabled = true;
+    formState.retryEnabled = false;
+    formState.retryMinutes = 30;
     formState.enable = true;
     formState.cross_tenant = false;
     formState.prices = {

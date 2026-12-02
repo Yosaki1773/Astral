@@ -199,6 +199,12 @@
         </div>
       </div>
     </header>
+    <RetryControls
+      v-if="appStore.mode !== RunMode.WORKER"
+      :record-id="currentRecordId"
+      :active="canTrackRetry"
+      @finished="recordStore.fetchRecordDetail(currentRecordId)"
+    />
 
     <!-- 主体区域：双栏联动观测台 -->
     <main class="workbench-container">
@@ -768,6 +774,9 @@ import {
   FileTextOutlined,
 } from "@ant-design/icons-vue";
 import { useRecordStore } from "@/stores/record";
+import { useAppStore } from "@/stores/app";
+import { RunMode } from "@/types/system";
+import RetryControls from "./RetryControls.vue";
 import { deleteRecord } from "@/api/record";
 import { formatDate } from "@/utils/format";
 import {
@@ -794,6 +803,11 @@ marked.setOptions({
 const router = useRouter();
 const route = useRoute();
 const recordStore = useRecordStore();
+const appStore = useAppStore();
+const canTrackRetry = computed(() =>
+  recordStore.currentRecord?.id === currentRecordId.value &&
+  ["init", "processing"].includes(recordStore.currentRecord.status ?? ""),
+);
 
 const activeRightTab = ref<
   | "preview"
@@ -865,7 +879,7 @@ const conversationData = computed(() => {
         }
       }
     }
-  } catch (e) {}
+  } catch { /* 非 JSON 正文不参与对话预览。 */ }
   try {
     if (recordStore.currentRecord?.response_data) {
       const res = JSON.parse(recordStore.currentRecord.response_data);
@@ -880,7 +894,7 @@ const conversationData = computed(() => {
         messages.push(...converted);
       }
     }
-  } catch (e) {}
+  } catch { /* 非 JSON 正文不参与对话预览。 */ }
   return system !== undefined ? { system, messages } : messages;
 });
 
