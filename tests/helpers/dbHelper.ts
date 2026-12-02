@@ -183,8 +183,8 @@ function createAdapter(): DBAdapter {
  */
 function runD1Command(args: string[]): string {
     return execFileSync(
-        "npx",
-        ["wrangler", "d1", "execute", TEST_DB_NAME, "--local", "--config", TEST_WRANGLER_CONFIG, ...args],
+        process.execPath,
+        [join(process.cwd(), "node_modules", "wrangler", "bin", "wrangler.js"), "d1", "execute", TEST_DB_NAME, "--local", "--config", TEST_WRANGLER_CONFIG, ...args],
         { encoding: "utf-8", stdio: "pipe" },
     );
 }

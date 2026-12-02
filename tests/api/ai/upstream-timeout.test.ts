@@ -307,5 +307,18 @@ describe("Upstream Timeout & Orphan Recovery", () => {
         expect(record.status).toBe("failed");
         expect(record.failed_code).toBe("recovered_orphan");
         expect(record.end_at).toBeTruthy();
+
+        const activity = await requestHelper.get(`/record/${record.id}/activity.json`, adminToken);
+        expect(activity.status).toBe(200);
+        expect(activity.body.activities).toHaveLength(1);
+        expect(activity.body.activities[0]).toMatchObject({
+            stage: "result", details: { failed_code: "recovered_orphan" },
+        });
+        const again = await requestHelper.post("/record/recover-orphans.json", {}, adminToken);
+        expect(again.status).toBe(200);
+        expect(again.body.recovered).toBe(0);
+        const after = await requestHelper.get(`/record/${record.id}/activity.json`, adminToken);
+        expect(after.status).toBe(200);
+        expect(after.body.activities).toHaveLength(1);
     }, 15000);
 });

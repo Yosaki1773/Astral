@@ -134,10 +134,13 @@ describe("Record Delete API", () => {
             const res = await requestHelper.del("/record/clear-all", adminToken);
             expect(res.status).toBe(200);
             expect(res.body.success).toBe(true);
-            expect(res.body.deleted).toBeGreaterThanOrEqual(3);
+            expect(res.body.deleted).toBe(countBefore);
 
             // All records deleted
             expect(await getRecordCount()).toBe(0);
+            const again = await requestHelper.del("/record/clear-all", adminToken);
+            expect(again.status).toBe(200);
+            expect(again.body.deleted).toBe(0);
         });
     });
 });

@@ -155,15 +155,20 @@ class ORMService {
         // Date 补丁 + 使用当前请求的 D1 binding
         // worker 模式的 knex-cloudflare-d1 不实现 _formatBindings()，
         // Date 对象直接传给 D1 bind() 会报错（只接受 string|number|null）
-        const originalQuery = (ClientD1.prototype as any)._query;
-        (ClientD1.prototype as any)._query = async function (connection: any, obj: any) {
+        (ClientD1.prototype as any)._query = async function (_connection: any, obj: any) {
+            if (!obj.sql) throw new Error("The query is empty");
             if (obj.bindings) {
                 obj.bindings = obj.bindings.map((b: any) =>
                     b instanceof Date ? b.toISOString() : b
                 );
             }
-            // 始终使用 this.d1Driver 而非 connection 参数（可能来自过期的连接池）
-            return originalQuery.call(this, (this as any).d1Driver, obj);
+            const callMethod = obj.method === "del" || obj.method === "counter"
+                || ((obj.method === "insert" || obj.method === "update") && !obj.returning) ? "run" : "all";
+            // 始终使用当前请求的 binding，并保留继承的 SQLite processResponse 所需的每条语句元数据。
+            const result = await this.d1Driver.prepare(obj.sql).bind(...obj.bindings)[callMethod]();
+            obj.response = result.results;
+            obj.context = { changes: result.meta.changes, lastID: result.meta.last_row_id };
+            return obj;
         };
 
         sutando.addConnection({
