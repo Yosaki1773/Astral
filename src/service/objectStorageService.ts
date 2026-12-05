@@ -258,6 +258,32 @@ async function getText(key: string): Promise<string | null> {
     return new TextDecoder().decode(data);
 }
 
+
+/**
+ * 批量文本读取器：只解析一次存储位置并复用 TextDecoder，避免高频扫描时反复查 config 表。
+ */
+async function createTextReader(): Promise<(key: string) => Promise<string | null>> {
+    const location = await resolveStorageLocation();
+    assertLocationAvailable(location);
+    const fallback = alternateStorageLocation(location);
+    const hasFallback = isLocationAvailable(fallback);
+    const decoder = new TextDecoder();
+
+    return async (key: string): Promise<string | null> => {
+        assertValidKey(key);
+        const primary = await getFromLocation(location, key);
+        if (primary) {
+            return decoder.decode(primary);
+        }
+        if (!hasFallback) {
+            return null;
+        }
+        const secondary = await getFromLocation(fallback, key);
+        return secondary ? decoder.decode(secondary) : null;
+    };
+}
+
+
 export default {
     setR2Bucket,
     put,
@@ -267,4 +293,5 @@ export default {
     listKeysByPrefix,
     putText,
     getText,
+    createTextReader,
 };

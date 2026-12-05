@@ -69,14 +69,76 @@ async function clearPayloads(tenantId?: number): Promise<number> {
 }
 
 const RECORD_ID_FROM_KEY = /^record\/(\d+)$/;
+const JSON_ESCAPABLE_CHARS = /["\\/\b\f\n\r\t]/;
+const SCAN_YIELD_INTERVAL_MS = 12;
 
 
-function payloadContainsKeyword(payload: string | null, needle: string): boolean {
+interface KeywordMatcher {
+    needle: string;
+    hasJsonEscapableChar: boolean;
+    unicodeEscapes: string[];
+}
+
+
+function buildKeywordMatcher(needle: string): KeywordMatcher {
+    const escapeSet = new Set<string>();
+    for (const ch of needle) {
+        for (const variant of [ch, ch.toUpperCase()]) {
+            for (let i = 0; i < variant.length; i++) {
+                escapeSet.add(`\\u${variant.charCodeAt(i).toString(16).padStart(4, "0")}`);
+            }
+        }
+    }
+    return {
+        needle,
+        hasJsonEscapableChar: JSON_ESCAPABLE_CHARS.test(needle),
+        unicodeEscapes: [...escapeSet],
+    };
+}
+
+
+function yieldToEventLoop(): Promise<void> {
+    if (typeof setImmediate === "function") {
+        return new Promise(resolve => setImmediate(resolve));
+    }
+    return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+
+function parseStoredPayload(recordId: number, raw: string | null): RecordPayload {
+    if (!raw) {
+        return { request: null, response: null };
+    }
+    try {
+        const parsed = JSON.parse(raw) as Partial<RecordPayload>;
+        return {
+            request: parsed.request ?? null,
+            response: parsed.response ?? null,
+        };
+    } catch (e) {
+        console.error(`[RecordService] Failed to parse stored payload for record ${recordId}:`, e);
+        return { request: null, response: null };
+    }
+}
+
+
+function payloadContainsKeyword(payload: string | null, matcher: KeywordMatcher): boolean {
     if (!payload) {
         return false;
     }
-    if (payload.toLowerCase().includes(needle)) {
+    const lowerPayload = payload.toLowerCase();
+    if (lowerPayload.includes(matcher.needle)) {
         return true;
+    }
+
+    // 只有原文中出现反斜杠转义时，JSON.parse 解码后的字符串才可能产生原文未命中的新子串。
+    if (!lowerPayload.includes("\\")) {
+        return false;
+    }
+    const mayMatchViaUnicode = lowerPayload.includes("\\u")
+        && matcher.unicodeEscapes.some(esc => lowerPayload.includes(esc));
+    if (!matcher.hasJsonEscapableChar && !mayMatchViaUnicode) {
+        return false;
     }
 
     // 详情展示会解析 JSON；同时搜索解码后的字符串，避免中文转义、引号、换行等漏检。
@@ -90,7 +152,7 @@ function payloadContainsKeyword(payload: string | null, needle: string): boolean
 
     function containsText(value: unknown): boolean {
         if (typeof value === "string") {
-            return value.toLowerCase().includes(needle);
+            return value.toLowerCase().includes(matcher.needle);
         }
         if (value !== null && typeof value === "object") {
             return Object.values(value).some(containsText);
@@ -102,35 +164,76 @@ function payloadContainsKeyword(payload: string | null, needle: string): boolean
 }
 
 
+interface FindMatchingRecordIdsOptions {
+    candidateIds?: number[];
+    signal?: AbortSignal;
+}
+
+
 /**
- * 按关键字扫描对象存储中所有 record 载荷，返回请求或响应字段中含子串的 record id 集合。
+ * 按关键字扫描对象存储中 record 载荷，返回请求或响应字段中含子串的 record id 集合。
  * 大小写不敏感；只在 keyword 非空时调用。
  *
- * 注意：当前实现是 O(N) 全表扫描 + 每个对象 BLOB 解码，规模大时性能差。
- * 后续可优化方向：在 record 表加预提取的消息内容列 + FTS 索引 / 改用 R2 批量读取。
+ * 传入 candidateIds 时仅扫描满足前置条件（租户/模型/用户/状态/时间）的候选记录；
+ * 扫描过程定期让出事件循环并监听 signal 中止，避免长扫描阻塞 Node 主线程。
  */
-async function findMatchingRecordIds(keyword: string): Promise<number[]> {
+async function findMatchingRecordIds(
+    keyword: string,
+    options?: FindMatchingRecordIdsOptions,
+): Promise<number[]> {
     const needle = keyword.toLowerCase();
     if (!needle) {
         return [];
     }
 
-    const keys = await objectStorageService.listKeysByPrefix(RECORD_PAYLOAD_PREFIX);
+    const signal = options?.signal;
+    if (signal?.aborted) {
+        return [];
+    }
+
+    let targetIds: number[];
+    if (options?.candidateIds !== undefined) {
+        targetIds = options.candidateIds;
+        if (targetIds.length === 0) {
+            return [];
+        }
+    } else {
+        const keys = await objectStorageService.listKeysByPrefix(RECORD_PAYLOAD_PREFIX);
+        targetIds = [];
+        for (const key of keys) {
+            const match = RECORD_ID_FROM_KEY.exec(key);
+            if (!match) {
+                continue;
+            }
+            const recordId = parseInt(match[1], 10);
+            if (!Number.isNaN(recordId)) {
+                targetIds.push(recordId);
+            }
+        }
+    }
+
+    const matcher = buildKeywordMatcher(needle);
+    const readText = await objectStorageService.createTextReader();
     const matched: number[] = [];
+    let lastYieldAt = Date.now();
 
-    for (const key of keys) {
-        const match = RECORD_ID_FROM_KEY.exec(key);
-        if (!match) {
-            continue;
-        }
-        const recordId = parseInt(match[1], 10);
-        if (Number.isNaN(recordId)) {
-            continue;
+    for (const recordId of targetIds) {
+        if (signal?.aborted) {
+            break;
         }
 
-        const payload = await readPayload(recordId);
-        if (payloadContainsKeyword(payload.request, needle) || payloadContainsKeyword(payload.response, needle)) {
-            matched.push(recordId);
+        const raw = await readText(storageKey(recordId));
+        if (raw) {
+            const payload = parseStoredPayload(recordId, raw);
+            if (payloadContainsKeyword(payload.request, matcher) || payloadContainsKeyword(payload.response, matcher)) {
+                matched.push(recordId);
+            }
+        }
+
+        const now = Date.now();
+        if (now - lastYieldAt >= SCAN_YIELD_INTERVAL_MS) {
+            await yieldToEventLoop();
+            lastYieldAt = Date.now();
         }
     }
 

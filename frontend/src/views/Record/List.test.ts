@@ -120,7 +120,7 @@ describe('record list feedback', () => {
         expect(wrapper.text()).toContain('record 1');
     });
 
-    it('avoids duplicate mount requests and keeps short node background refreshes silent', async () => {
+    it('keeps auto-refresh disabled by default in node mode and keeps manual background refreshes silent until slow threshold', async () => {
         useAppStore().mode = RunMode.NODE;
         const initial = deferred();
         vi.mocked(listRecords).mockReturnValueOnce(initial.promise);
@@ -129,9 +129,13 @@ describe('record list feedback', () => {
         expect(listRecords).toHaveBeenCalledTimes(1);
         initial.resolve(response());
         await flushPromises();
+
+        await vi.advanceTimersByTimeAsync(15000);
+        expect(listRecords).toHaveBeenCalledTimes(1);
+
         const pending = deferred();
         vi.mocked(listRecords).mockReturnValueOnce(pending.promise);
-        await vi.advanceTimersByTimeAsync(5000);
+        await wrapper.get('button[role="switch"]').trigger('click');
         expect(listRecords).toHaveBeenCalledTimes(2);
         expect(useRecordStore().listLoading).toBe(false);
         await vi.advanceTimersByTimeAsync(2999);

@@ -176,8 +176,8 @@ watch(() => recordStore.records, records => {
     else selectedPreviewRecord.value = null;
 });
 
-// worker 模式下 D1 写入配额紧张：默认关闭自动刷新、且把间隔改回 30 秒
-// node 模式保持原有行为：默认开启、5 秒刷新一次
+// 默认关闭自动刷新，避免慢查询（如全量关键字检索）在超时后持续后台轮询导致请求堆积；
+// 用户可手动开启：worker 模式间隔 30 秒，node 模式间隔 5 秒。
 const isWorkerMode = computed(() => appStore.mode === RunMode.WORKER);
 
 const {
@@ -187,7 +187,12 @@ const {
     setIntervalValue,
     remainingSeconds,
 } = useAutoRefresh({
-    callback: () => loadData({ background: true }),
+    callback: async () => {
+        await loadData({ background: true });
+        if (recordStore.listLoadFailed) {
+            stopAutoRefresh();
+        }
+    },
     defaultInterval: 30000,
     immediate: false,
 });
@@ -204,13 +209,8 @@ onMounted(async () => {
         }
     }
 
-    if (isWorkerMode.value) {
-        setIntervalValue(30000);
-        stopAutoRefresh();
-    } else {
-        setIntervalValue(5000);
-        void startAutoRefresh();
-    }
+    setIntervalValue(isWorkerMode.value ? 30000 : 5000);
+    stopAutoRefresh();
 });
 
 onUnmounted(() => {

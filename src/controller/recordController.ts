@@ -31,11 +31,25 @@ async function listRecords(c: Context) {
     const userIds = query.user_ids ? query.user_ids.split(",").map(Number).filter(Boolean) : null;
     const modelIds = query.model_ids ? query.model_ids.split(",").map(Number).filter(Boolean) : null;
 
-    // 关键字搜索：trim 后非空才扫描对象存储；trim 后为空等价于未提供
+    // 关键字搜索：trim 后非空才扫描对象存储；先用其余筛选条件收缩候选集并监听客户端断开中止
     const trimmedKeyword = typeof keyword === "string" ? keyword.trim() : "";
     let recordIds: number[] | null = null;
     if (trimmedKeyword) {
-        recordIds = await recordService.findMatchingRecordIds(trimmedKeyword);
+        const candidateIds = await recordManager.listCandidateIds({
+            status,
+            startTime: start_time,
+            endTime: end_time,
+            userIds,
+            modelIds,
+        }, scope.tenantId);
+        const signal = c.req.raw?.signal;
+        recordIds = await recordService.findMatchingRecordIds(trimmedKeyword, {
+            candidateIds,
+            signal,
+        });
+        if (signal?.aborted) {
+            return new Response(null, { status: 499 });
+        }
     }
 
     const { list: records, total } = await recordManager.list({

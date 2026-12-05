@@ -106,9 +106,11 @@ async function latest(limit: number = 10, summaryOnly: boolean = false, tenantId
 }
 
 
-async function list(options: RecordListOptions, tenantId?: number) {
+function buildFilteredQuery(
+    options: Pick<RecordListOptions, "status" | "startTime" | "endTime" | "userIds" | "modelIds">,
+    tenantId?: number,
+) {
     const q = SgRecord.query();
-
     if (tenantId !== undefined) {
         q.where("tenant_id", tenantId);
     }
@@ -128,6 +130,22 @@ async function list(options: RecordListOptions, tenantId?: number) {
     if (options.modelIds && options.modelIds.length > 0) {
         q.whereIn("model_id", options.modelIds);
     }
+
+    return q;
+}
+
+
+async function listCandidateIds(
+    options: Pick<RecordListOptions, "status" | "startTime" | "endTime" | "userIds" | "modelIds">,
+    tenantId?: number,
+): Promise<number[]> {
+    const rows = await buildFilteredQuery(options, tenantId).select("id").orderBy("id", "desc").get();
+    return rows.all().map((row: SgRecord) => Number(row.id));
+}
+
+
+async function list(options: RecordListOptions, tenantId?: number) {
+    const q = buildFilteredQuery(options, tenantId);
     if (options.recordIds && options.recordIds.length > 0) {
         q.whereIn("id", options.recordIds);
     } else if (options.recordIds && options.recordIds.length === 0) {
@@ -258,6 +276,7 @@ export default {
     findByIdInTenant,
     latest,
     list,
+    listCandidateIds,
     recent,
     listIdsByTenant,
     deleteById,
