@@ -511,6 +511,117 @@ function createAccumulator(format: ApiFormat, expectedChoices: number): Accumula
 }
 
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : null;
+}
+
+
+function hasNonEmptyString(value: unknown): boolean {
+    return typeof value === "string" && value.length > 0;
+}
+
+
+/**
+ * 判定客户端协议的单个 SSE 帧是否已包含实质输出（区别于 message_start / ping / 空 role / 空容器等握手帧）。
+ * 仅用于 probeUpstreamStream 决定何时提交下游，不改变 accumulator 的 TTFT 语义。
+ */
+function isSubstantiveStreamFrame(format: ApiFormat, frame: StreamFrame): boolean {
+    if (frame.comment || !frame.data || frame.data === "[DONE]") return false;
+    let parsed: Record<string, unknown> | null = null;
+    try {
+        parsed = asRecord(JSON.parse(frame.data));
+    } catch {
+        return false;
+    }
+    if (!parsed) return false;
+
+    if (format === ApiFormat.ANTHROPIC) {
+        const type = typeof parsed.type === "string" ? parsed.type : frame.event;
+        if (type === "content_block_delta") {
+            const delta = asRecord(parsed.delta);
+            return !!delta && (
+                hasNonEmptyString(delta.text)
+                || hasNonEmptyString(delta.thinking)
+                || hasNonEmptyString(delta.partial_json)
+                || hasNonEmptyString(delta.signature)
+                || delta.citation != null
+            );
+        }
+        if (type === "content_block_start") {
+            const block = asRecord(parsed.content_block);
+            if (!block) return false;
+            if (block.type === "text") return hasNonEmptyString(block.text);
+            if (block.type === "thinking") return hasNonEmptyString(block.thinking);
+            return true;
+        }
+        if (type === "message_delta") {
+            return asRecord(parsed.delta)?.stop_reason != null;
+        }
+        return false;
+    }
+
+    if (format === ApiFormat.RESPONSES) {
+        const type = typeof parsed.type === "string" ? parsed.type : frame.event;
+        if (!type || type === "response.created" || type === "response.in_progress" || type === "response.queued"
+            || type === "error" || type === "response.failed") {
+            return false;
+        }
+        if (type === "response.output_item.added") {
+            const item = asRecord(parsed.item);
+            if (!item) return false;
+            if (item.type === "message") {
+                return Array.isArray(item.content) && item.content.some(entry => {
+                    const part = asRecord(entry);
+                    return !!part && (hasNonEmptyString(part.text) || hasNonEmptyString(part.refusal));
+                });
+            }
+            if (item.type === "reasoning") {
+                return (Array.isArray(item.summary) && item.summary.some(entry => hasNonEmptyString(asRecord(entry)?.text)))
+                    || (Array.isArray(item.content) && item.content.some(entry => hasNonEmptyString(asRecord(entry)?.text)))
+                    || hasNonEmptyString(item.encrypted_content);
+            }
+            return true;
+        }
+        if (type === "response.content_part.added" || type === "response.reasoning_summary_part.added") {
+            const part = asRecord(parsed.part);
+            return !!part && (hasNonEmptyString(part.text) || hasNonEmptyString(part.refusal));
+        }
+        if (type.endsWith(".delta")) {
+            return hasNonEmptyString(parsed.delta);
+        }
+        if (type.endsWith(".done")) {
+            return hasNonEmptyString(parsed.text)
+                || hasNonEmptyString(parsed.arguments)
+                || hasNonEmptyString(parsed.refusal)
+                || type === "response.output_item.done";
+        }
+        return false;
+    }
+
+    const choices = parsed.choices;
+    if (!Array.isArray(choices) || choices.length === 0) return false;
+    return choices.some(entry => {
+        const choice = asRecord(entry);
+        if (!choice) return false;
+        if (choice.finish_reason != null) return true;
+        const delta = asRecord(choice.delta);
+        if (!delta) return false;
+        const functionCall = asRecord(delta.function_call);
+        return hasNonEmptyString(delta.content)
+            || hasNonEmptyString(delta.reasoning_content)
+            || hasNonEmptyString(delta.reasoning)
+            || hasNonEmptyString(delta.refusal)
+            || delta.audio != null
+            || (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
+            || (!!functionCall && (
+                hasNonEmptyString(functionCall.name) || hasNonEmptyString(functionCall.arguments)
+            ));
+    });
+}
+
+
 /** 前读只保留有限前导数据，不提交下游头，也不持久化被放弃的尝试。 */
 async function probeUpstreamStream(
     upstream: Response, clientFormat: ApiFormat, upstreamFormat: ApiFormat, converter: BaseConverter | null,
@@ -531,6 +642,7 @@ async function probeUpstreamStream(
     let horizon: ReturnType<typeof setTimeout> | undefined;
     const limit = new Promise<null>(resolve => { horizon = setTimeout(() => resolve(null), idleMs > 0 ? idleMs : 180_000); });
     let received = 0;
+    let hasSubstantiveOutput = false;
     try {
         while (true) {
             const read = abortTimeoutUtil.readChunk(reader, idleMs);
@@ -552,18 +664,21 @@ async function probeUpstreamStream(
                 throw new abortTimeoutUtil.TaggedError(FailedCode.SSE_PARSE_ERROR, "Upstream SSE buffer limit exceeded");
             }
             for (const event of split.events) {
-                const wasOutput = prelude.accumulator.isOutputStarted() || prelude.accumulator.isCompleted();
+                const wasOutput = hasSubstantiveOutput || prelude.accumulator.isCompleted();
                 const frames: StreamFrame[] = event.comment || !converter ? [event] : converter.convertStreamEvent(event.data, event.event, event.id);
                 for (const frame of frames) {
                     if (frame.comment || frame.data) prelude.frames.push(frame);
-                    if (!frame.comment && frame.data) prelude.accumulator.addEvent(frame);
+                    if (!frame.comment && frame.data) {
+                        prelude.accumulator.addEvent(frame);
+                        if (isSubstantiveStreamFrame(clientFormat, frame)) hasSubstantiveOutput = true;
+                    }
                 }
                 if (!wasOutput && prelude.accumulator.isErrored()) {
                     prelude.errorCode = upstreamFailureUtil.detectStreamFailureCode(upstreamFormat, event.data);
                     return prelude;
                 }
             }
-            if (prelude.ended || prelude.accumulator.isCompleted() || prelude.accumulator.isOutputStarted()
+            if (prelude.ended || prelude.accumulator.isCompleted() || hasSubstantiveOutput
                 || prelude.accumulator.isErrored() || received >= 256 * 1024) return prelude;
         }
     } catch (error) {
